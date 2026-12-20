@@ -1,0 +1,6 @@
+/gcpg
+/gcpg-relay
+/dist/
+*.test
+*.out
+.DS_Store

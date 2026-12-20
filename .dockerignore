@@ -1,0 +1,17 @@
+.git
+.gitignore
+README.md
+docs
+initial_spec.md
+schema
+cmd/gcpg
+internal/auth
+internal/cli
+internal/config
+internal/gcp
+internal/relay
+internal/shellquote
+internal/tunnel
+internal/uri
+*_test.go
+e2e_test.go

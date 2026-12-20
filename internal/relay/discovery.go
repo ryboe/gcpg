@@ -1,0 +1,550 @@
+package relay
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ryboe/gcpg/internal/gcp"
+	"github.com/ryboe/gcpg/internal/relayserver"
+	"github.com/ryboe/gcpg/internal/uri"
+)
+
+// ConnectivityMode is either "psa" or "psc".
+type ConnectivityMode string
+
+const (
+	ModePSA ConnectivityMode = "psa"
+	ModePSC ConnectivityMode = "psc"
+)
+
+// ErrPSCForwardingRuleDiscovery wraps errors returned when querying Compute
+// forwarding rules during PSC target discovery.
+var ErrPSCForwardingRuleDiscovery = errors.New("list PSC forwarding rules")
+
+// DiscoveredTarget contains full network, IAM flag, and endpoint metadata for a
+// Cloud SQL or AlloyDB PostgreSQL target.
+type DiscoveredTarget struct {
+	Target            uri.Target
+	ProjectNumber     string
+	Connectivity      ConnectivityMode
+	VPC               string
+	State             string
+	IAMAuthEnabled    bool
+	PrivateIPs        []string // Private IP (PSA) or consumer PSC forwarding-rule IP(s).
+	PSCDNSNames       []string // Canonical lowercased DNS names without trailing dot.
+	UniquePSCEndpoint string   // Non-empty when exactly 1 PSC forwarding rule exists in VPC.
+	UsesInternalIPv6  bool
+
+	// Raw flag slices/maps preserved for safe remediation generation.
+	CloudSQLFlags []gcp.CloudSQLDatabaseFlag
+	AlloyDBFlags  map[string]string
+}
+
+// EndpointSet holds sorted relay allowlist entries (<host>:<port>) and narrowed
+// firewall /32 & /128 destinations.
+type EndpointSet struct {
+	AllowedTargets []string
+	IPv4CIDRs      []string
+	IPv6CIDRs      []string
+	InstanceNames  []string
+}
+
+// DiscoverTarget resolves connectivity mode (PSA/PSC), VPC, endpoint IPs,
+// PSC DNS names, health state, and IAM flag status for target.
+func DiscoverTarget(ctx context.Context, client *gcp.Client, target uri.Target) (DiscoveredTarget, error) {
+	projNum := resolveProjectNumberBestEffort(ctx, client, target.Project)
+	if target.Type == uri.TypeCloudSQL {
+		return discoverCloudSQLTarget(ctx, client, target, projNum)
+	}
+	return discoverAlloyDBTarget(ctx, client, target, projNum)
+}
+
+func resolveProjectNumberBestEffort(ctx context.Context, client *gcp.Client, projectID string) string {
+	proj, err := client.GetProject(ctx, projectID)
+	if err != nil {
+		return ""
+	}
+	return proj.Number()
+}
+
+func discoverCloudSQLTarget(ctx context.Context, client *gcp.Client, target uri.Target, projNum string) (DiscoveredTarget, error) {
+	inst, err := client.GetCloudSQLInstance(ctx, target.Project, target.Instance)
+	if err != nil {
+		return DiscoveredTarget{}, err
+	}
+	if inst.Region != "" && inst.Region != target.Region {
+		return DiscoveredTarget{}, fmt.Errorf(
+			"target Cloud SQL instance %q is in region %q, not %q (use connection URI %s:%s:%s)",
+			target.Instance, inst.Region, target.Region, target.Project, inst.Region, target.Instance,
+		)
+	}
+	if !strings.HasPrefix(inst.DatabaseVersion, "POSTGRES_") {
+		return DiscoveredTarget{}, fmt.Errorf("target Cloud SQL instance %q runs %q: gcpg supports PostgreSQL only", target.Instance, inst.DatabaseVersion)
+	}
+
+	out := DiscoveredTarget{
+		Target:         target,
+		ProjectNumber:  projNum,
+		State:          inst.State,
+		IAMAuthEnabled: hasCloudSQLIAMFlag(inst.Settings.DatabaseFlags),
+		CloudSQLFlags:  inst.Settings.DatabaseFlags,
+	}
+
+	if privNet := inst.Settings.IPConfiguration.PrivateNetwork; privNet != "" {
+		vpc, err := ParseVPCFromSelfLink(privNet, target.Project, projNum)
+		if err == nil {
+			out.Connectivity = ModePSA
+			out.VPC = vpc
+			out.PrivateIPs = extractCloudSQLPrivateIPs(inst.IPAddresses)
+			out.UsesInternalIPv6 = anyIPv6(out.PrivateIPs)
+			return out, nil
+		}
+		// If PSA targets another project (e.g. Shared VPC) while PSC is also enabled,
+		// fall back to discovering a local-project consumer PSC forwarding rule.
+		if inst.PSCServiceAttachmentLink != "" {
+			if pscOut, pscErr := populatePSCTarget(ctx, client, out, inst.PSCServiceAttachmentLink, collectCloudSQLPSCDNS(inst)); pscErr == nil {
+				return pscOut, nil
+			}
+		}
+		return DiscoveredTarget{}, err
+	}
+
+	if inst.PSCServiceAttachmentLink != "" {
+		dnsNames := collectCloudSQLPSCDNS(inst)
+		return populatePSCTarget(ctx, client, out, inst.PSCServiceAttachmentLink, dnsNames)
+	}
+	return DiscoveredTarget{}, fmt.Errorf("target Cloud SQL instance %q has neither private IP (PSA) nor Private Service Connect configured (public IP is unsupported)", target.Instance)
+}
+
+func discoverAlloyDBTarget(ctx context.Context, client *gcp.Client, target uri.Target, projNum string) (DiscoveredTarget, error) {
+	cluster, err := client.GetAlloyDBCluster(ctx, target.Project, target.Region, target.Cluster)
+	if err != nil {
+		return DiscoveredTarget{}, err
+	}
+	inst, err := client.GetAlloyDBInstance(ctx, target.Project, target.Region, target.Cluster, target.Instance)
+	if err != nil {
+		return DiscoveredTarget{}, err
+	}
+
+	out := DiscoveredTarget{
+		Target:         target,
+		ProjectNumber:  projNum,
+		State:          inst.State,
+		IAMAuthEnabled: strings.EqualFold(inst.DatabaseFlags["alloydb.iam_authentication"], "on"),
+		AlloyDBFlags:   inst.DatabaseFlags,
+	}
+
+	if privNet := alloyDBClusterNetwork(cluster); privNet != "" {
+		vpc, err := ParseVPCFromSelfLink(privNet, target.Project, projNum)
+		if err != nil {
+			return DiscoveredTarget{}, err
+		}
+		out.Connectivity = ModePSA
+		out.VPC = vpc
+		if inst.IPAddress != "" {
+			out.PrivateIPs = []string{canonicalIP(inst.IPAddress)}
+		}
+		out.UsesInternalIPv6 = anyIPv6(out.PrivateIPs)
+		return out, nil
+	}
+
+	if inst.PSCInstanceConfig.ServiceAttachmentLink != "" {
+		dnsNames := collectAlloyDBPSCDNS(inst)
+		return populatePSCTarget(ctx, client, out, inst.PSCInstanceConfig.ServiceAttachmentLink, dnsNames)
+	}
+	return DiscoveredTarget{}, fmt.Errorf("AlloyDB instance %q has neither private VPC network (PSA) nor Private Service Connect configured", target.String())
+}
+
+func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTarget, serviceAttachmentLink string, dnsNames []string) (DiscoveredTarget, error) {
+	rules, err := client.ListForwardingRules(ctx, out.Target.Project, out.Target.Region)
+	if err != nil {
+		return DiscoveredTarget{}, fmt.Errorf("%w in %s/%s: %w", ErrPSCForwardingRuleDiscovery, out.Target.Project, out.Target.Region, err)
+	}
+	wantTarget := NormalizeComputeResourcePath(serviceAttachmentLink)
+	byVPC := make(map[string][]gcp.ForwardingRule)
+	for _, r := range rules {
+		if NormalizeComputeResourcePath(r.Target) != wantTarget {
+			continue
+		}
+		vpc, err := ParseVPCFromSelfLink(r.Network, out.Target.Project, out.ProjectNumber)
+		if err != nil {
+			continue
+		}
+		byVPC[vpc] = append(byVPC[vpc], r)
+	}
+	if len(byVPC) == 0 {
+		return DiscoveredTarget{}, fmt.Errorf("no consumer PSC forwarding rule found in %s/%s targeting %s",
+			out.Target.Project, out.Target.Region, wantTarget)
+	}
+
+	chosenVPC, err := choosePSCConsumerVPC(ctx, client, out.Target.Project, out.Target.Region, byVPC)
+	if err != nil {
+		return DiscoveredTarget{}, err
+	}
+	matchedRules := byVPC[chosenVPC]
+	ips := make([]string, 0, len(matchedRules))
+	for _, r := range matchedRules {
+		if r.IPAddress != "" {
+			ips = append(ips, canonicalIP(r.IPAddress))
+		}
+	}
+	ips = dedupSorted(ips)
+
+	out.Connectivity = ModePSC
+	out.VPC = chosenVPC
+	if len(matchedRules) == 1 && len(ips) == 1 {
+		out.UniquePSCEndpoint = ips[0]
+	}
+	out.PrivateIPs = ips
+	out.PSCDNSNames = dedupSorted(dnsNames)
+	out.UsesInternalIPv6 = anyIPv6(ips)
+	return out, nil
+}
+
+func choosePSCConsumerVPC(ctx context.Context, client *gcp.Client, project, region string, byVPC map[string][]gcp.ForwardingRule) (string, error) {
+	if len(byVPC) == 1 {
+		for vpc := range byVPC {
+			return vpc, nil
+		}
+	}
+	vpcs := slices.Sorted(maps.Keys(byVPC))
+
+	// Prefer the unique VPC that already has a gcpg relay deployed.
+	var withRelay []string
+	for _, vpc := range vpcs {
+		svc, err := client.GetCloudRunService(ctx, project, region, ServiceName(vpc))
+		if err == nil && svc.Labels[ManagedByLabelKey] == ManagedByLabelValue {
+			withRelay = append(withRelay, vpc)
+		}
+	}
+	if len(withRelay) == 1 {
+		return withRelay[0], nil
+	}
+	return "", fmt.Errorf("multiple consumer VPCs have PSC forwarding rules for this database (%s); deploy a relay in one VPC first",
+		strings.Join(vpcs, ", "))
+}
+
+// DiscoverVPCEndpoints discovers all PostgreSQL Cloud SQL (:3307) and AlloyDB
+// (:5433) endpoints attached to (project, vpc, region). requiredType's Admin API
+// must succeed; the sibling DB Admin API treats SERVICE_DISABLED as 0 instances
+// while failing cleanly on 403 PERMISSION_DENIED so existing DBs are never
+// silently dropped from GCPG_ALLOWED_TARGETS or egress firewalls.
+func DiscoverVPCEndpoints(ctx context.Context, client *gcp.Client, project, projectNumber, vpc, region string, requiredType uri.DBType) (EndpointSet, error) {
+	return discoverVPCEndpointsWithSQLCache(ctx, client, project, projectNumber, vpc, region, requiredType, nil, false, nil)
+}
+
+func discoverVPCEndpointsWithSQLCache(
+	ctx context.Context,
+	client *gcp.Client,
+	project, projectNumber, vpc, region string,
+	requiredType uri.DBType,
+	preloadedSQL []gcp.CloudSQLInstance,
+	hasPreloadedSQL bool,
+	preloadedSQLErr error,
+) (EndpointSet, error) {
+	rules, err := client.ListForwardingRules(ctx, project, region)
+	if err != nil {
+		return EndpointSet{}, fmt.Errorf("list forwarding rules in %s/%s: %w", project, region, err)
+	}
+	rulesByTarget := indexForwardingRulesForVPC(rules, project, projectNumber, vpc)
+
+	var acc endpointAccumulator
+
+	sqlErr := collectCloudSQLRegionEndpoints(ctx, client, project, projectNumber, vpc, region, rulesByTarget, preloadedSQL, hasPreloadedSQL, preloadedSQLErr, &acc)
+	if sqlErr != nil {
+		if requiredType == uri.TypeCloudSQL || !gcp.IsServiceDisabled(sqlErr) {
+			return EndpointSet{}, fmt.Errorf("enumerate Cloud SQL instances in %s/%s: %w", project, region, sqlErr)
+		}
+	}
+
+	alloyErr := collectAlloyDBRegionEndpoints(ctx, client, project, projectNumber, vpc, region, rulesByTarget, &acc)
+	if alloyErr != nil {
+		if requiredType == uri.TypeAlloyDB || !gcp.IsServiceDisabled(alloyErr) {
+			return EndpointSet{}, fmt.Errorf("enumerate AlloyDB instances in %s/%s: %w", project, region, alloyErr)
+		}
+	}
+
+	return acc.finish(), nil
+}
+
+func indexForwardingRulesForVPC(rules []gcp.ForwardingRule, project, projNum, vpc string) map[string][]gcp.ForwardingRule {
+	out := make(map[string][]gcp.ForwardingRule)
+	for _, r := range rules {
+		rVPC, err := ParseVPCFromSelfLink(r.Network, project, projNum)
+		if err != nil || rVPC != vpc {
+			continue
+		}
+		key := NormalizeComputeResourcePath(r.Target)
+		if key != "" {
+			out[key] = append(out[key], r)
+		}
+	}
+	return out
+}
+
+func collectCloudSQLRegionEndpoints(
+	ctx context.Context,
+	client *gcp.Client,
+	project, projNum, vpc, region string,
+	rulesByTarget map[string][]gcp.ForwardingRule,
+	preloaded []gcp.CloudSQLInstance,
+	hasPreloaded bool,
+	preloadedErr error,
+	acc *endpointAccumulator,
+) error {
+	instances, err := preloaded, preloadedErr
+	if !hasPreloaded {
+		instances, err = client.ListCloudSQLInstances(ctx, project)
+	}
+	if err != nil {
+		return err
+	}
+	for _, inst := range instances {
+		if inst.Region != region || !strings.HasPrefix(inst.DatabaseVersion, "POSTGRES_") {
+			continue
+		}
+		instID := fmt.Sprintf("%s:%s:%s", project, region, inst.Name)
+		if privNet := inst.Settings.IPConfiguration.PrivateNetwork; privNet != "" {
+			if instVPC, err := ParseVPCFromSelfLink(privNet, project, projNum); err == nil && instVPC == vpc {
+				for _, ip := range extractCloudSQLPrivateIPs(inst.IPAddresses) {
+					acc.addIP(ip, 3307)
+				}
+				acc.addInstance(instID)
+			}
+		}
+		if inst.PSCServiceAttachmentLink != "" {
+			acc.addPSCInstance(inst.PSCServiceAttachmentLink, rulesByTarget, collectCloudSQLPSCDNS(inst), 3307, instID)
+		}
+	}
+	return nil
+}
+
+func collectAlloyDBRegionEndpoints(ctx context.Context, client *gcp.Client, project, projNum, vpc, region string, rulesByTarget map[string][]gcp.ForwardingRule, acc *endpointAccumulator) error {
+	clusters, err := client.ListAlloyDBClusters(ctx, project, region)
+	if err != nil {
+		return err
+	}
+	for _, cluster := range clusters {
+		clusterID := ExtractServiceShortName(cluster.Name)
+		clusterVPC := ""
+		if privNet := alloyDBClusterNetwork(cluster); privNet != "" {
+			if parsedVPC, err := ParseVPCFromSelfLink(privNet, project, projNum); err == nil {
+				clusterVPC = parsedVPC
+			}
+		}
+
+		instances, err := client.ListAlloyDBInstances(ctx, project, region, clusterID)
+		if err != nil {
+			return err
+		}
+		for _, inst := range instances {
+			instID := fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s",
+				project, region, clusterID, ExtractServiceShortName(inst.Name))
+			if clusterVPC == vpc && inst.IPAddress != "" {
+				acc.addIP(inst.IPAddress, 5433)
+				acc.addInstance(instID)
+			}
+			if inst.PSCInstanceConfig.ServiceAttachmentLink != "" {
+				acc.addPSCInstance(inst.PSCInstanceConfig.ServiceAttachmentLink, rulesByTarget, collectAlloyDBPSCDNS(inst), 5433, instID)
+			}
+		}
+	}
+	return nil
+}
+
+func alloyDBClusterNetwork(cluster gcp.AlloyDBCluster) string {
+	if cluster.NetworkConfig.Network != "" {
+		return cluster.NetworkConfig.Network
+	}
+	return cluster.Network
+}
+
+type endpointAccumulator struct {
+	targets   []string
+	v4CIDRs   []string
+	v6CIDRs   []string
+	instances []string
+}
+
+func (a *endpointAccumulator) addPSCInstance(serviceAttachmentLink string, rulesByTarget map[string][]gcp.ForwardingRule, dnsNames []string, port int, instID string) {
+	if serviceAttachmentLink == "" {
+		return
+	}
+	matched := rulesByTarget[NormalizeComputeResourcePath(serviceAttachmentLink)]
+	if len(matched) == 0 {
+		return
+	}
+	for _, r := range matched {
+		if r.IPAddress != "" {
+			a.addIP(r.IPAddress, port)
+		}
+	}
+	for _, dns := range dnsNames {
+		a.addDNS(dns, port)
+	}
+	a.addInstance(instID)
+}
+
+func (a *endpointAccumulator) addIP(rawIP string, port int) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil || !addr.IsValid() || addr.Is4In6() {
+		return
+	}
+	a.targets = append(a.targets, net.JoinHostPort(addr.String(), strconv.Itoa(port)))
+	cidr := hostCIDR(addr)
+	if addr.Is4() {
+		a.v4CIDRs = append(a.v4CIDRs, cidr)
+	} else {
+		a.v6CIDRs = append(a.v6CIDRs, cidr)
+	}
+}
+
+func hostCIDR(addr netip.Addr) string {
+	if addr.Is4() {
+		return addr.String() + "/32"
+	}
+	return addr.String() + "/128"
+}
+
+func (a *endpointAccumulator) addDNS(rawDNS string, port int) {
+	canon, err := relayserver.CanonicalizeHost(rawDNS)
+	if err != nil {
+		return
+	}
+	a.targets = append(a.targets, net.JoinHostPort(canon, strconv.Itoa(port)))
+}
+
+func (a *endpointAccumulator) addInstance(name string) {
+	if name != "" {
+		a.instances = append(a.instances, name)
+	}
+}
+
+func (a *endpointAccumulator) finish() EndpointSet {
+	return EndpointSet{
+		AllowedTargets: dedupSorted(a.targets),
+		IPv4CIDRs:      dedupSorted(a.v4CIDRs),
+		IPv6CIDRs:      dedupSorted(a.v6CIDRs),
+		InstanceNames:  dedupSorted(a.instances),
+	}
+}
+
+func hasCloudSQLIAMFlag(flags []gcp.CloudSQLDatabaseFlag) bool {
+	for _, f := range flags {
+		if f.Name == "cloudsql.iam_authentication" && strings.EqualFold(f.Value, "on") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCloudSQLPrivateIPs(addrs []gcp.CloudSQLIPAddress) []string {
+	var out []string
+	for _, a := range addrs {
+		if strings.EqualFold(a.Type, "PRIVATE") && a.IPAddress != "" {
+			out = append(out, canonicalIP(a.IPAddress))
+		}
+	}
+	return dedupSorted(out)
+}
+
+func collectCloudSQLPSCDNS(inst gcp.CloudSQLInstance) []string {
+	var raw []string
+	if inst.DNSName != "" {
+		raw = append(raw, inst.DNSName)
+	}
+	for _, d := range inst.DNSNames {
+		if d.Name != "" && (d.ConnectionType == "" || strings.EqualFold(d.ConnectionType, "PRIVATE_SERVICE_CONNECT")) {
+			raw = append(raw, d.Name)
+		}
+	}
+	return canonicalizeDNSList(raw)
+}
+
+func collectAlloyDBPSCDNS(inst gcp.AlloyDBInstance) []string {
+	var raw []string
+	if inst.PSCInstanceConfig.PSCDNSName != "" {
+		raw = append(raw, inst.PSCInstanceConfig.PSCDNSName)
+	}
+	raw = append(raw, inst.PSCInstanceInfo.PSCAutoDNSNames...)
+	return canonicalizeDNSList(raw)
+}
+
+func canonicalizeDNSList(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if c, err := relayserver.CanonicalizeHost(s); err == nil {
+			out = append(out, c)
+		}
+	}
+	return dedupSorted(out)
+}
+
+func canonicalIP(raw string) string {
+	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && addr.IsValid() {
+		return addr.String()
+	}
+	return strings.TrimSpace(raw)
+}
+
+func anyIPv6(ips []string) bool {
+	for _, ip := range ips {
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() && !addr.Is4In6() {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupSorted(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	copied := slices.Clone(items)
+	slices.Sort(copied)
+	return slices.Compact(copied)
+}
+
+// TargetEndpoints returns the expected <host>:<port> entries for a single
+// DiscoveredTarget so status checks can verify GCPG_ALLOWED_TARGETS membership.
+func (d DiscoveredTarget) TargetEndpoints() []string {
+	port := strconv.Itoa(d.Target.DefaultPort())
+	var out []string
+	for _, ip := range d.PrivateIPs {
+		out = append(out, net.JoinHostPort(ip, port))
+	}
+	for _, dns := range d.PSCDNSNames {
+		out = append(out, net.JoinHostPort(dns, port))
+	}
+	return dedupSorted(out)
+}
+
+// IsHealthyState reports whether the DB instance state is RUNNABLE (Cloud SQL)
+// or READY (AlloyDB).
+func (d DiscoveredTarget) IsHealthyState() bool {
+	if d.Target.Type == uri.TypeCloudSQL {
+		return strings.EqualFold(d.State, "RUNNABLE")
+	}
+	return strings.EqualFold(d.State, "READY")
+}
+
+// RequiredHostCIDRs returns the narrowed /32 or /128 CIDR strings for d's IPs.
+func (d DiscoveredTarget) RequiredHostCIDRs() ([]string, error) {
+	if len(d.PrivateIPs) == 0 {
+		return nil, errors.New("database target has no discovered private or PSC endpoint IP")
+	}
+	out := make([]string, 0, len(d.PrivateIPs))
+	for _, ip := range d.PrivateIPs {
+		if addr, err := netip.ParseAddr(ip); err == nil {
+			out = append(out, hostCIDR(addr))
+		}
+	}
+	return dedupSorted(out), nil
+}

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ryboe/gcpg/schema/config.schema.json",
+  "title": "gcpg configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "default_postgres_client": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Default PostgreSQL client binary or path invoked by `gcpg connect` (defaults to \"psql\")."
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "connection_uri"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "not": {
+              "enum": ["true", "false", "null"]
+            },
+            "description": "Friendly lowercase slug name for the database instance."
+          },
+          "connection_uri": {
+            "type": "string",
+            "oneOf": [
+              {
+                "pattern": "^[a-z]([a-z0-9-]{0,28}[a-z0-9])?:[a-z]([a-z0-9-]{0,61}[a-z0-9])?:[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+              },
+              {
+                "pattern": "^projects/[a-z]([a-z0-9-]{0,28}[a-z0-9])?/locations/[a-z]([a-z0-9-]{0,61}[a-z0-9])?/clusters/[a-z]([a-z0-9-]{0,61}[a-z0-9])?/instances/[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+              }
+            ],
+            "description": "Cloud SQL (<project>:<region>:<instance>) or AlloyDB (projects/<project>/locations/<region>/clusters/<cluster>/instances/<instance>) URI."
+          },
+          "credentials_path": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Optional path to an ADC or Service Account JSON file (~ is expanded at runtime)."
+          },
+          "default_db_name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Optional default PostgreSQL database name (defaults to \"postgres\")."
+          },
+          "pg_options": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Optional space-separated PostgreSQL GUC key=value options (e.g. \"default_transaction_read_only=on statement_timeout=30s\")."
+          }
+        }
+      }
+    }
+  }
+}

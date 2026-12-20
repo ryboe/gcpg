@@ -1,0 +1,408 @@
+package relay
+
+import (
+	"encoding/json/v2"
+	"strings"
+	"testing"
+
+	"pgregory.net/rapid"
+
+	"github.com/ryboe/gcpg/internal/auth"
+	"github.com/ryboe/gcpg/internal/gcp"
+)
+
+func TestEmbeddedDefaultImagePlaceholderRejectedOnResolve(t *testing.T) {
+	t.Parallel()
+
+	if !IsOfficialImageRepo(DefaultPinnedImage, OfficialImageRepo) {
+		t.Fatalf("embedded DefaultPinnedImage %q does not match OfficialImageRepo %q", DefaultPinnedImage, OfficialImageRepo)
+	}
+	// Unstamped dev build placeholder (all-zero sha256) must fail fast locally
+	// instead of passing validation and failing inside a slow Cloud Run LRO.
+	if err := ValidateDigestPinnedImage(DefaultPinnedImage); err == nil {
+		t.Fatalf("expected placeholder all-zero digest %q to be rejected", DefaultPinnedImage)
+	}
+	if _, err := ResolveReconcileImage("", "", DefaultPinnedImage, OfficialImageRepo); err == nil || !strings.Contains(err.Error(), "dev build") {
+		t.Fatalf("expected clear dev-build error from ResolveReconcileImage, got %v", err)
+	}
+}
+
+func TestImageValidationAndCustomMirrorPreservation(t *testing.T) {
+	t.Parallel()
+
+	validDigest := "sha256:" + strings.Repeat("a", 64)
+	validDigest2 := "sha256:" + strings.Repeat("b", 64)
+	officialOld := OfficialImageRepo + "@" + validDigest
+	officialNew := OfficialImageRepo + "@" + validDigest2
+	mirrorPinned := "us-west1-docker.pkg.dev/my-proj/gcpg/gcpg-relay@" + validDigest
+	mirrorTagged := "us-west1-docker.pkg.dev/my-proj/gcpg/gcpg-relay:v1.0.0"
+
+	for _, bad := range []string{
+		"",
+		"ghcr.io/ryboe/gcpg-relay:latest",
+		"ghcr.io/ryboe/gcpg-relay",
+		"ghcr.io/ryboe/gcpg-relay@sha256:short",
+		"ghcr.io/ryboe/gcpg-relay@sha256:" + strings.Repeat("A", 64),
+		"nodomain@sha256:" + strings.Repeat("a", 64),
+	} {
+		if err := ValidateDigestPinnedImage(bad); err == nil {
+			t.Errorf("ValidateDigestPinnedImage(%q) succeeded, expected error", bad)
+		}
+	}
+
+	// 1. Omitting --image on an existing digest-pinned custom mirror preserves it.
+	res, err := ResolveReconcileImage("", mirrorPinned, officialNew, OfficialImageRepo)
+	if err != nil || !res.PreservedMirror || res.Image != mirrorPinned || res.Notice == "" {
+		t.Fatalf("expected custom mirror preservation, got %+v err=%v", res, err)
+	}
+
+	// 2. Omitting --image on an unpinned custom mirror fails closed.
+	if _, err := ResolveReconcileImage("", mirrorTagged, officialNew, OfficialImageRepo); err == nil {
+		t.Fatal("expected unpinned custom image to fail closed")
+	}
+
+	// 3. Omitting --image on an older official ghcr.io image upgrades cleanly.
+	res, err = ResolveReconcileImage("", officialOld, officialNew, OfficialImageRepo)
+	if err != nil || res.PreservedMirror || res.Image != officialNew {
+		t.Fatalf("expected official upgrade to %s, got %+v err=%v", officialNew, res, err)
+	}
+
+	// 4. Passing explicit digest-pinned --image overrides mirror.
+	mirrorNew := "us-west1-docker.pkg.dev/my-proj/gcpg/gcpg-relay@" + validDigest2
+	res, err = ResolveReconcileImage(mirrorNew, mirrorPinned, officialNew, OfficialImageRepo)
+	if err != nil || res.Image != mirrorNew {
+		t.Fatalf("expected explicit --image override, got %+v err=%v", res, err)
+	}
+}
+
+func TestSubnetSelectionRejectsSmallAndExternalIPv6(t *testing.T) {
+	t.Parallel()
+
+	subnets := []gcp.Subnetwork{
+		{Name: "too-small", Network: "projects/12345/global/networks/vpc-a", IPCidrRange: "10.0.0.0/28", StackType: "IPV4_ONLY"},
+		{Name: "ext-v6", Network: "projects/12345/global/networks/vpc-a", IPCidrRange: "10.0.1.0/24", StackType: "IPV4_IPV6", IPv6AccessType: "EXTERNAL"},
+		{Name: "v6-only", Network: "projects/12345/global/networks/vpc-a", IPCidrRange: "", StackType: "IPV6_ONLY", IPv6AccessType: "INTERNAL"},
+		{Name: "good-v4", Network: "projects/12345/global/networks/vpc-a", IPCidrRange: "10.0.2.0/26", StackType: "IPV4_ONLY"},
+		{Name: "other-vpc", Network: "projects/my-proj/global/networks/vpc-b", IPCidrRange: "10.0.3.0/24", StackType: "IPV4_ONLY"},
+	}
+
+	// Auto-select picks the unique eligible /26+ non-EXTERNAL subnet via numeric project ID match.
+	sn, err := SelectSubnet(subnets, "my-proj", "12345", "vpc-a", "", false)
+	if err != nil || sn.Name != "good-v4" {
+		t.Fatalf("expected good-v4, got %+v err=%v", sn, err)
+	}
+
+	// Explicit --subnet pointing to EXTERNAL IPv6 must ALWAYS be rejected.
+	if _, err := SelectSubnet(subnets, "my-proj", "12345", "vpc-a", "ext-v6", false); err == nil || !strings.Contains(err.Error(), "EXTERNAL") {
+		t.Fatalf("expected EXTERNAL IPv6 rejection, got %v", err)
+	}
+
+	// Internal IPv6 PSC rejects IPV4_ONLY and requires IPV4_IPV6 + INTERNAL.
+	if _, err := SelectSubnet(subnets, "my-proj", "12345", "vpc-a", "good-v4", true); err == nil {
+		t.Fatal("expected IPV4_ONLY rejection for internal IPv6 PSC")
+	}
+
+	subnets = append(subnets, gcp.Subnetwork{
+		Name: "good-dual-internal", Network: "projects/my-proj/global/networks/vpc-a",
+		IPCidrRange: "10.0.4.0/24", StackType: "IPV4_IPV6", IPv6AccessType: "INTERNAL",
+	})
+	// Now 2 eligible subnets exist -> auto-select fails cleanly listing both and requiring --subnet.
+	if _, err := SelectSubnet(subnets, "my-proj", "12345", "vpc-a", "", false); err == nil || !strings.Contains(err.Error(), "--subnet") {
+		t.Fatalf("expected --subnet disambiguation error, got %v", err)
+	}
+	// Internal IPv6 PSC auto-selects good-dual-internal uniquely.
+	sn, err = SelectSubnet(subnets, "my-proj", "12345", "vpc-a", "", true)
+	if err != nil || sn.Name != "good-dual-internal" {
+		t.Fatalf("expected good-dual-internal, got %+v err=%v", sn, err)
+	}
+}
+
+func TestParseVPCFromSelfLinkNumericAndSharedVPC(t *testing.T) {
+	t.Parallel()
+
+	vpc, err := ParseVPCFromSelfLink("https://www.googleapis.com/compute/v1/projects/123456789012/global/networks/uswest1-vpc", "proj-1", "123456789012")
+	if err != nil || vpc != "uswest1-vpc" {
+		t.Fatalf("expected uswest1-vpc, got %q err=%v", vpc, err)
+	}
+	if _, err := ParseVPCFromSelfLink("projects/host-proj/global/networks/shared-vpc", "service-proj", "999"); err == nil || !strings.Contains(err.Error(), "Shared VPC") {
+		t.Fatalf("expected Shared VPC rejection, got %v", err)
+	}
+	// Numeric self-link when project number lookup failed must stay fail-closed
+	// while advising roles/browser / cloudresourcemanager.googleapis.com.
+	if _, err := ParseVPCFromSelfLink("projects/123456789012/global/networks/uswest1-vpc", "proj-1", ""); err == nil || !strings.Contains(err.Error(), "roles/browser") || !strings.Contains(err.Error(), "cloudresourcemanager.googleapis.com") {
+		t.Fatalf("expected actionable roles/browser error for unverified numeric self-link, got %v", err)
+	}
+	// Numeric self-link belonging to a different known project number stays a Shared VPC error.
+	if _, err := ParseVPCFromSelfLink("projects/999999999999/global/networks/shared-vpc", "proj-1", "123456789012"); err == nil || !strings.Contains(err.Error(), "Shared VPC is not supported") {
+		t.Fatalf("expected Shared VPC rejection for mismatched numeric project, got %v", err)
+	}
+}
+
+func TestPlanServiceMaskAndZeroTargetSerialization(t *testing.T) {
+	t.Parallel()
+
+	img := OfficialImageRepo + "@sha256:" + strings.Repeat("c", 64)
+	desired := PlanService(ServicePlanInput{
+		Project:        "proj-1",
+		Region:         "us-west1",
+		VPC:            "my-vpc",
+		SubnetName:     "sub-1",
+		Image:          img,
+		CallerAudience: "cid-new",
+		AllowedTargets: []string{"10.0.1.3:5433", "10.79.244.2:3307"},
+		ExistingService: &gcp.CloudRunService{
+			CustomAudiences: []string{"cid-existing"},
+		},
+	})
+
+	// Merging preserves existing audiences without clobbering.
+	if len(desired.CustomAudiences) != 2 {
+		t.Fatalf("expected merged customAudiences of len 2, got %v", desired.CustomAudiences)
+	}
+
+	// Metadata-only drift (customAudiences) produces updateMask without "template".
+	existing := desired
+	existing.CustomAudiences = []string{"cid-existing"}
+	mask := DiffServiceUpdateMask(existing, desired)
+	if len(mask) != 1 || mask[0] != "customAudiences" {
+		t.Fatalf("expected [customAudiences] updateMask, got %v", mask)
+	}
+
+	// Zero targets (invokerIamDisabled: false, minInstanceCount: 0) MUST serialize in JSON!
+	existing.InvokerIAMDisabled = true
+	existing.Template = &gcp.CloudRunRevision{
+		ServiceAccount:                desired.Template.ServiceAccount,
+		Timeout:                       desired.Template.Timeout,
+		MaxInstanceRequestConcurrency: desired.Template.MaxInstanceRequestConcurrency,
+		Scaling:                       &gcp.CloudRunScaling{MinInstanceCount: 2, MaxInstanceCount: 4},
+		VPCAccess:                     desired.Template.VPCAccess,
+		Containers:                    desired.Template.Containers,
+	}
+	mask = DiffServiceUpdateMask(existing, desired)
+	patchBody := buildMaskedServicePatch(desired, mask, "etag-1")
+	rawJSON, err := json.Marshal(patchBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(rawJSON)
+	if !strings.Contains(s, `"invokerIamDisabled":false`) {
+		t.Fatalf("expected explicit invokerIamDisabled:false in PATCH JSON, got %s", s)
+	}
+	if !strings.Contains(s, `"minInstanceCount":0`) {
+		t.Fatalf("expected explicit minInstanceCount:0 in PATCH JSON, got %s", s)
+	}
+}
+
+func TestAuditCustomAudiencesForHumanAndServiceAccount(t *testing.T) {
+	t.Parallel()
+
+	human := &auth.Credentials{Type: auth.TypeAuthorizedUser, ClientID: "team-cid"}
+	present, extra := AuditCustomAudiences([]string{"team-cid", "stale-cid"}, human)
+	if !present || len(extra) != 1 || extra[0] != "stale-cid" {
+		t.Fatalf("unexpected human audit: present=%v extra=%v", present, extra)
+	}
+
+	// Service account has no client_id: recognize Google's shared ADC client_id cleanly.
+	sa := &auth.Credentials{Type: auth.TypeServiceAccount}
+	present, extra = AuditCustomAudiences([]string{auth.DefaultADCClientID, "old-custom-cid"}, sa)
+	if !present || len(extra) != 1 || extra[0] != "old-custom-cid" {
+		t.Fatalf("unexpected SA audit: present=%v extra=%v", present, extra)
+	}
+}
+
+func TestPlanFirewallsOmitsEmptyFamilyAllowRule(t *testing.T) {
+	t.Parallel()
+
+	plan := PlanFirewalls("proj-1", "vpc-1", []string{"10.0.1.3/32"}, nil)
+	if plan.AllowIPv4 == nil || len(plan.AllowIPv4.DestinationRanges) != 1 {
+		t.Fatalf("expected narrowed IPv4 allow rule, got %+v", plan.AllowIPv4)
+	}
+	if plan.AllowIPv6 != nil {
+		t.Fatalf("expected nil IPv6 allow rule when 0 IPv6 endpoints exist, got %+v", plan.AllowIPv6)
+	}
+	if plan.DenyIPv4.Priority != 110 || plan.DenyIPv6.Priority != 110 {
+		t.Fatalf("expected priority 110 deny rules")
+	}
+}
+
+func TestFindShadowingRulesPrecedenceAndSecureTagJSON(t *testing.T) {
+	t.Parallel()
+
+	// Real Compute v1 getEffectiveFirewalls payload containing targetSecureTags objects,
+	// hierarchical policies, goto_next delegation, equal-priority DENY tie, and priority-105 ALLOW.
+	rawJSON := `{
+		"firewalls": [
+			{"name": "gcpg-allow-db-egress-vpc-1", "direction": "EGRESS", "priority": 100, "targetTags": ["gcpg-relay-vpc-1"], "allowed": [{"IPProtocol": "tcp", "ports": ["3307", "5433"]}]},
+			{"name": "gcpg-deny-all-egress-vpc-1", "direction": "EGRESS", "priority": 110, "targetTags": ["gcpg-relay-vpc-1"], "denied": [{"IPProtocol": "all"}]},
+			{"name": "high-prio-allow", "direction": "EGRESS", "priority": 50, "allowed": [{"IPProtocol": "all"}]},
+			{"name": "tie-deny-100", "direction": "EGRESS", "priority": 100, "targetTags": ["gcpg-relay-vpc-1"], "denied": [{"IPProtocol": "all"}]},
+			{"name": "bypass-allow-105", "direction": "EGRESS", "priority": 105, "targetTags": ["gcpg-relay-vpc-1"], "allowed": [{"IPProtocol": "all"}]},
+			{"name": "other-tag-allow-105", "direction": "EGRESS", "priority": 105, "targetTags": ["unrelated-tag"], "allowed": [{"IPProtocol": "all"}]},
+			{"name": "below-deny-allow-115", "direction": "EGRESS", "priority": 115, "allowed": [{"IPProtocol": "all"}]}
+		],
+		"firewallPolicys": [
+			{
+				"name": "locations/global/firewallPolicies/org-pol",
+				"type": "HIERARCHY",
+				"rules": [
+					{"priority": 50, "direction": "EGRESS", "action": "goto_next"},
+					{"priority": 200, "direction": "EGRESS", "action": "allow", "targetSecureTags": [{"name": "tagValues/999", "state": "INEFFECTIVE"}]},
+					{"priority": 1000, "direction": "EGRESS", "action": "allow", "targetSecureTags": [{"name": "tagValues/123", "state": "EFFECTIVE"}]}
+				]
+			}
+		]
+	}`
+
+	var eff gcp.EffectiveFirewallsResponse
+	if err := json.Unmarshal([]byte(rawJSON), &eff); err != nil {
+		t.Fatalf("unmarshal Compute v1 getEffectiveFirewalls JSON with targetSecureTags objects: %v", err)
+	}
+
+	shadows := FindShadowingRules(eff, "vpc-1")
+	joined := strings.Join(shadows, "\n")
+	for _, want := range []string{"high-prio-allow", "tie-deny-100", "bypass-allow-105", "org-pol"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected shadow %q in %v", want, shadows)
+		}
+	}
+	for _, unwanted := range []string{"gcpg-allow", "gcpg-deny", "other-tag-allow-105", "below-deny-allow-115", "goto_next", "priority 200"} {
+		if strings.Contains(joined, unwanted) {
+			t.Fatalf("unexpected shadow %q in %v", unwanted, shadows)
+		}
+	}
+}
+
+func TestValidateAllowAndDenyFirewallsStrict(t *testing.T) {
+	t.Parallel()
+
+	plan := PlanFirewalls("proj-1", "vpc-1", []string{"10.0.1.3/32"}, []string{"fd20::1/128"})
+
+	if probs := ValidateAllowFirewall(*plan.AllowIPv4, "proj-1", "123456789012", "vpc-1", false, []string{"10.0.1.3/32"}); len(probs) != 0 {
+		t.Fatalf("valid IPv4 allow rule failed: %v", probs)
+	}
+	if probs := ValidateAllowFirewall(*plan.AllowIPv6, "proj-1", "123456789012", "vpc-1", true, []string{"fd20::1/128"}); len(probs) != 0 {
+		t.Fatalf("valid IPv6 allow rule failed: %v", probs)
+	}
+	if probs := ValidateDenyFirewall(plan.DenyIPv4, plan.DenyIPv4, "proj-1", "123456789012", "vpc-1"); len(probs) != 0 {
+		t.Fatalf("valid IPv4 deny rule failed: %v", probs)
+	}
+
+	// Full Compute network self-link with numeric project number matches cleanly.
+	numericNetDeny := plan.DenyIPv4
+	numericNetDeny.Network = "https://www.googleapis.com/compute/v1/projects/123456789012/global/networks/vpc-1"
+	if !FirewallMatches(numericNetDeny, plan.DenyIPv4, "proj-1", "123456789012", "vpc-1") {
+		t.Fatal("expected FirewallMatches to accept full numeric Compute self-link for matching VPC")
+	}
+
+	// Cross-VPC collision: rule attached to vpc-other must fail FirewallMatches,
+	// ValidateDenyFirewall, and ValidateAllowFirewall.
+	wrongVPCDeny := plan.DenyIPv4
+	wrongVPCDeny.Network = "https://www.googleapis.com/compute/v1/projects/proj-1/global/networks/vpc-other"
+	if FirewallMatches(wrongVPCDeny, plan.DenyIPv4, "proj-1", "123456789012", "vpc-1") {
+		t.Fatal("FirewallMatches must reject firewall attached to wrong VPC")
+	}
+	if probs := ValidateDenyFirewall(wrongVPCDeny, plan.DenyIPv4, "proj-1", "123456789012", "vpc-1"); len(probs) == 0 || !strings.Contains(strings.Join(probs, "; "), "network") {
+		t.Fatalf("ValidateDenyFirewall must flag wrong-VPC network, got %v", probs)
+	}
+	wrongVPCAllow := *plan.AllowIPv4
+	wrongVPCAllow.Network = "projects/proj-1/global/networks/vpc-other"
+	if probs := ValidateAllowFirewall(wrongVPCAllow, "proj-1", "123456789012", "vpc-1", false, []string{"10.0.1.3/32"}); len(probs) == 0 || !strings.Contains(strings.Join(probs, "; "), "network") {
+		t.Fatalf("ValidateAllowFirewall must flag wrong-VPC network, got %v", probs)
+	}
+
+	// Tampered 0.0.0.0/0, priority 500, protocol all, wrong tag must all be rejected.
+	tamperedAllow := *plan.AllowIPv4
+	tamperedAllow.DestinationRanges = []string{"0.0.0.0/0"}
+	tamperedAllow.Priority = 500
+	tamperedAllow.Allowed = []gcp.FirewallRule{{IPProtocol: "all"}}
+	tamperedAllow.TargetTags = []string{"wrong-tag"}
+	probs := ValidateAllowFirewall(tamperedAllow, "proj-1", "123456789012", "vpc-1", false, []string{"10.0.1.3/32"})
+	joined := strings.Join(probs, "; ")
+	for _, want := range []string{"priority", "targetTags", "tcp:3307,5433", "0.0.0.0/0", "10.0.1.3/32"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected tampered allow audit to mention %q, got: %s", want, joined)
+		}
+	}
+
+	// Tampered /24 CIDR is rejected even though it contains 10.0.1.3.
+	broadAllow := *plan.AllowIPv4
+	broadAllow.DestinationRanges = []string{"10.0.1.0/24"}
+	if probs := ValidateAllowFirewall(broadAllow, "proj-1", "123456789012", "vpc-1", false, []string{"10.0.1.3/32"}); len(probs) == 0 {
+		t.Fatal("expected /24 allow CIDR to be rejected as overly broad")
+	}
+
+	// Tampered deny rule with wrong priority/direction/range is rejected.
+	tamperedDeny := plan.DenyIPv4
+	tamperedDeny.Priority = 200
+	tamperedDeny.DestinationRanges = []string{"10.0.0.0/8"}
+	if probs := ValidateDenyFirewall(tamperedDeny, plan.DenyIPv4, "proj-1", "123456789012", "vpc-1"); len(probs) < 2 {
+		t.Fatalf("expected tampered deny rule problems, got %v", probs)
+	}
+}
+
+func TestPropertyDeterministicRelayNaming(t *testing.T) {
+	t.Parallel()
+
+	vpcGen := rapid.StringMatching(`^[a-zA-Z0-9_-]{1,90}$`)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		vpc := vpcGen.Draw(rt, "vpc")
+		svc := ServiceName(vpc)
+		tag := NetworkTag(vpc)
+		fwAllowV4 := AllowIPv4FirewallName(vpc)
+		fwDenyV4 := DenyIPv4FirewallName(vpc)
+		fwAllowV6 := AllowIPv6FirewallName(vpc)
+		fwDenyV6 := DenyIPv6FirewallName(vpc)
+
+		assertRFC1035(rt, svc, MaxCloudRunNameLen)
+		assertRFC1035(rt, tag, MaxComputeNameLen)
+		assertRFC1035(rt, fwAllowV4, MaxComputeNameLen)
+		assertRFC1035(rt, fwDenyV4, MaxComputeNameLen)
+		assertRFC1035(rt, fwAllowV6, MaxComputeNameLen)
+		assertRFC1035(rt, fwDenyV6, MaxComputeNameLen)
+
+		// Long distinct VPC names with identical long prefixes must hash collision-free.
+		longPrefix := strings.Repeat("a", 55)
+		if ServiceName(longPrefix+"-one") == ServiceName(longPrefix+"-two") {
+			rt.Fatalf("collision on long VPC Cloud Run service names")
+		}
+		if AllowIPv6FirewallName(longPrefix+"-one") == AllowIPv6FirewallName(longPrefix+"-two") {
+			rt.Fatalf("collision on long VPC firewall names")
+		}
+		// Consecutive hyphens (valid in GCP Compute VPC names) must not collide with single hyphen.
+		if ServiceName("prod-db") != "gcpg-relay-prod-db" {
+			rt.Fatalf("unexpected normal VPC service name %q", ServiceName("prod-db"))
+		}
+		if ServiceName("prod--db") == ServiceName("prod-db") {
+			rt.Fatalf("double-hyphen VPC name collided with single-hyphen VPC name")
+		}
+		if NetworkTag("prod--db") == NetworkTag("prod-db") {
+			rt.Fatalf("double-hyphen VPC network tag collided with single-hyphen VPC")
+		}
+	})
+}
+
+func assertRFC1035(t *rapid.T, name string, maxLen int) {
+	if len(name) == 0 || len(name) > maxLen {
+		t.Fatalf("name %q has invalid length %d (max %d)", name, len(name), maxLen)
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		t.Fatalf("name %q does not start with lowercase letter", name)
+	}
+	if name[len(name)-1] == '-' {
+		t.Fatalf("name %q ends with hyphen", name)
+	}
+	if strings.Contains(name, "--") {
+		t.Fatalf("name %q contains double hyphen", name)
+	}
+	for i := range len(name) {
+		c := name[i]
+		if !isRFC1035Char(c) {
+			t.Fatalf("name %q contains invalid char %q", name, c)
+		}
+	}
+}
+
+func isRFC1035Char(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
