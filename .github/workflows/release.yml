@@ -1,0 +1,244 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify Before Release
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go vet -tags=e2e ./...
+          go test -race -count=1 ./...
+
+  relay-image:
+    name: Publish Relay Image
+    needs: verify
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      image-ref: ${{ steps.ref.outputs.image_ref }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/ryboe/gcpg-relay
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+
+      - name: Build and push relay image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          no-cache: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Validate pushed digest
+        id: ref
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Error: unexpected image digest: $DIGEST" >&2
+            exit 1
+          fi
+          echo "image_ref=ghcr.io/ryboe/gcpg-relay@${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest relay container provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/ryboe/gcpg-relay
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    name: Build & Publish Release Artifacts
+    needs: relay-image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build stripped binaries and deterministic archives
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RELAY_IMAGE: ${{ needs.relay-image.outputs.image-ref }}
+        run: |
+          set -euo pipefail
+
+          version="${TAG_NAME#v}"
+          short_commit="${COMMIT_SHA:0:12}"
+          source_date_epoch="$(git log -1 --format=%ct)"
+          ldflags="-s -w -X main.version=${TAG_NAME} -X main.commit=${short_commit} -X main.relayImage=${RELAY_IMAGE}"
+
+          host_arch="$(go env GOARCH)"
+
+          mkdir -p dist
+
+          build_target() {
+            local goos="$1"
+            local goarch="$2"
+            local extra_env="$3"
+            local stage="dist/stage-${goos}-${goarch}"
+            local archive="dist/gcpg_${version}_${goos}_${goarch}.tar.gz"
+
+            rm -rf "$stage"
+            mkdir -p "$stage"
+
+            if [[ -n "$extra_env" ]]; then
+              env CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" "$extra_env" \
+                go build -trimpath -ldflags="$ldflags" -o "${stage}/gcpg" ./cmd/gcpg
+            else
+              env CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+                go build -trimpath -ldflags="$ldflags" -o "${stage}/gcpg" ./cmd/gcpg
+            fi
+
+            if [[ "$goos" == "linux" && "$goarch" == "$host_arch" ]]; then
+              out="$("${stage}/gcpg" --version)"
+              echo "Verified binary version output: ${out}"
+              [[ "$out" == "gcpg ${TAG_NAME} (${short_commit})" ]]
+            fi
+
+            cp LICENSE README.md "$stage/"
+            tar --sort=name --mtime="@${source_date_epoch}" --owner=0 --group=0 --numeric-owner \
+              -C "$stage" -cf - gcpg LICENSE README.md | gzip -n > "$archive"
+            rm -rf "$stage"
+          }
+
+          build_target darwin arm64 "GOARM64=v8.4,crypto"
+          build_target linux  amd64 "GOAMD64=v2"
+          build_target linux  arm64 ""
+
+          # Record the pinned relay image digest for downstream source packagers
+          # (e.g. homebrew-core, Debian, RPM, AUR) that build from source tarballs.
+          printf '%s\n' "$RELAY_IMAGE" > dist/relay-image.txt
+
+          (
+            cd dist
+            sha256sum gcpg_*.tar.gz relay-image.txt > checksums.txt
+          )
+          cat dist/checksums.txt
+
+      - name: Attest release artifact provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          RELAY_IMAGE: ${{ needs.relay-image.outputs.image-ref }}
+        run: |
+          set -euo pipefail
+
+          notes_file="$(mktemp)"
+          cat > "$notes_file" <<EOF
+          ### Relay Container Image
+          \`${RELAY_IMAGE}\`
+
+          ### Verify Build Provenance
+          \`\`\`bash
+          gh attestation verify gcpg_${TAG_NAME#v}_<os>_<arch>.tar.gz --repo ryboe/gcpg
+          gh attestation verify oci://${RELAY_IMAGE} --repo ryboe/gcpg
+          \`\`\`
+          EOF
+
+          args=(
+            release create "$TAG_NAME"
+            dist/gcpg_*.tar.gz
+            dist/relay-image.txt
+            dist/checksums.txt
+            --repo "$GITHUB_REPOSITORY"
+            --verify-tag
+            --title "$TAG_NAME"
+            --generate-notes
+            --notes-file "$notes_file"
+          )
+          if [[ "$TAG_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh "${args[@]}"
+          rm -f "$notes_file"
