@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/alloydbconn v1.21.0
 	cloud.google.com/go/cloudsqlconn v1.27.3
 	github.com/alecthomas/kong v1.17.0
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	oneyaml.dev/go v1.0.0
 	pgregory.net/rapid v1.3.0
 )
