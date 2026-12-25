@@ -35,9 +35,10 @@ type fakeGCPState struct {
 	sqlDisabled    bool
 	alloyDisabled  bool
 	alloyForbidden  bool
-	forceConflict   int  // number of 409 responses on Cloud Run PATCH before succeeding
-	forceFWConflict bool // simulate concurrent CreateFirewall 409 race once
-	omitIDToken     bool // omit id_token from /token response
+	forceConflict     int  // number of 409 responses on Cloud Run PATCH before succeeding
+	forceFWConflict   bool // simulate concurrent CreateFirewall 409 race once
+	forceRunDelete404 bool // simulate concurrent Cloud Run DELETE 404 race once
+	omitIDToken       bool // omit id_token from /token response
 
 	sqlInstances      map[string]gcp.CloudSQLInstance
 	alloyClusters     map[string]gcp.AlloyDBCluster
@@ -485,6 +486,11 @@ func (st *fakeGCPState) handleCloudRunService(w http.ResponseWriter, r *http.Req
 		_ = json.MarshalWrite(w, map[string]any{"name": "op-patch", "done": true})
 	case http.MethodDelete:
 		delete(st.runServices, key)
+		if st.forceRunDelete404 {
+			st.forceRunDelete404 = false
+			writeGCPError(w, 404, "NOT_FOUND", "service already deleted")
+			return
+		}
 		_ = json.MarshalWrite(w, map[string]any{"name": "op-del", "done": true})
 	}
 }
@@ -2398,5 +2404,178 @@ func TestConnectFailFastAndRelayOwnershipProtection(t *testing.T) {
 	}
 	if _, exists := st.firewalls[denyName]; !exists {
 		t.Fatal("cross-VPC firewall must NOT be deleted by DeleteVPCFirewalls")
+	}
+
+	// Re-running destroy after relay is already deleted must STILL refuse touching the cross-VPC firewall.
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql", "--force"}); code == 0 || !strings.Contains(errOut.String(), "vpc-other") {
+		t.Fatalf("absent-relay destroy must still refuse cross-VPC firewall, code=%d stderr=%q", code, errOut.String())
+	}
+	if _, exists := st.firewalls[denyName]; !exists {
+		t.Fatal("cross-VPC firewall must NOT be deleted during absent-relay orphan check")
+	}
+}
+
+func TestRelayDestroyIdempotentAndOrphanRecovery(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	adcPath := writeTestADC(t, tmp, 0o600)
+	st := newBaseFakeGCPState()
+
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	customMirror := "us-west1-docker.pkg.dev/proj-a/gcpg/gcpg-relay@sha256:" + strings.Repeat("f", 64)
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-sql",
+		"--connection-uri", "proj-a:us-west1:sql-1", "--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add failed: %s", errOut.String())
+	}
+
+	// 1. Destroying before any relay exists is a clean no-op (even on non-TTY without --force).
+	app, out, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql"}); code != 0 || !strings.Contains(out.String(), "already absent; nothing to destroy") {
+		t.Fatalf("expected absent relay destroy to succeed as no-op, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+
+	// 2. Create relay, simulate concurrent 404 on DELETE -> still cleans up firewalls cleanly!
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", customMirror}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+	st.mu.Lock()
+	st.forceRunDelete404 = true
+	st.mu.Unlock()
+
+	app, out, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql", "--force"}); code != 0 ||
+		!strings.Contains(out.String(), "was already absent; deleted VPC vpc-main egress firewalls") {
+		t.Fatalf("expected concurrent-404 relay destroy to clean up firewalls, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if len(st.runServices) != 0 || len(st.firewalls) != 0 {
+		t.Fatalf("expected relay & firewalls deleted, services=%d firewalls=%d", len(st.runServices), len(st.firewalls))
+	}
+
+	// 3. Re-running destroy right after is an idempotent no-op (with and without --force).
+	for _, args := range [][]string{
+		{"--config", cfgPath, "relay", "destroy", "my-sql"},
+		{"--config", cfgPath, "relay", "destroy", "my-sql", "--force"},
+	} {
+		app, out, errOut = newTestApp(srv, "", false)
+		if code := app.Run(context.Background(), args); code != 0 || !strings.Contains(out.String(), "already absent; nothing to destroy") {
+			t.Fatalf("expected idempotent re-run %v to succeed, code=%d stdout=%q stderr=%q", args, code, out.String(), errOut.String())
+		}
+	}
+
+	// 4. Partial-failure recovery: relay already deleted, orphaned VPC firewalls remain.
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", customMirror}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+	st.mu.Lock()
+	delete(st.runServices, "us-west1/gcpg-relay-vpc-main")
+	st.mu.Unlock()
+
+	// Non-TTY without --force must refuse before deleting orphaned firewalls.
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql"}); code == 0 ||
+		!strings.Contains(errOut.String(), "orphaned VPC vpc-main egress firewalls") {
+		t.Fatalf("expected non-TTY refusal for orphaned firewalls, code=%d stderr=%q", code, errOut.String())
+	}
+	if len(st.firewalls) == 0 {
+		t.Fatal("orphaned firewalls must remain intact after non-TTY refusal")
+	}
+
+	// Interactive TTY answering 'n' aborts cleanly.
+	app, _, errOut = newTestApp(srv, "n\n", true)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql"}); code != 0 || !strings.Contains(errOut.String(), "Aborted.") {
+		t.Fatalf("expected clean abort on 'n', code=%d stderr=%q", code, errOut.String())
+	}
+	if len(st.firewalls) == 0 {
+		t.Fatal("orphaned firewalls must remain intact after abort")
+	}
+
+	// Interactive TTY answering 'y' cleans up all orphaned firewalls.
+	app, out, errOut = newTestApp(srv, "y\n", true)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql"}); code != 0 ||
+		!strings.Contains(out.String(), "was already absent; deleted orphaned VPC vpc-main egress firewalls") {
+		t.Fatalf("expected TTY orphan cleanup to succeed, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if len(st.firewalls) != 0 {
+		t.Fatalf("expected all orphaned firewalls deleted, left=%d", len(st.firewalls))
+	}
+}
+
+func TestRelayDestroyMultiRegionIdempotentAndPartialRecovery(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	adcPath := writeTestADC(t, tmp, 0o600)
+
+	st := newBaseFakeGCPState()
+	st.runRegions = []string{"us-west1", "us-east1"}
+	st.sqlInstances["sql-east"] = gcp.CloudSQLInstance{
+		Name:            "sql-east",
+		Region:          "us-east1",
+		State:           "RUNNABLE",
+		DatabaseVersion: "POSTGRES_18",
+		IPAddresses:     []gcp.CloudSQLIPAddress{{Type: "PRIVATE", IPAddress: "10.0.3.10"}},
+		Settings: gcp.CloudSQLSettings{
+			DatabaseFlags:   []gcp.CloudSQLDatabaseFlag{{Name: "cloudsql.iam_authentication", Value: "on"}},
+			IPConfiguration: gcp.CloudSQLIPConfig{PrivateNetwork: "projects/proj-a/global/networks/vpc-main"},
+		},
+	}
+
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	customMirror := "us-west1-docker.pkg.dev/proj-a/gcpg/gcpg-relay@sha256:" + strings.Repeat("1", 64)
+	for _, pair := range [][2]string{{"west-sql", "proj-a:us-west1:sql-1"}, {"east-sql", "proj-a:us-east1:sql-east"}} {
+		app, _, errOut := newTestApp(srv, "", false)
+		if code := app.Run(context.Background(), []string{
+			"--config", cfgPath, "config", "add", pair[0],
+			"--connection-uri", pair[1], "--credentials-path", adcPath,
+		}); code != 0 {
+			t.Fatalf("config add %s failed: %s", pair[0], errOut.String())
+		}
+		app, _, errOut = newTestApp(srv, "", false)
+		if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", pair[0], "--image", customMirror}); code != 0 {
+			t.Fatalf("relay create %s failed: %s", pair[0], errOut.String())
+		}
+	}
+
+	// Simulate partial destroy failure: us-west1 relay deleted, but AllowIPv4 still retains 10.0.2.10/32.
+	st.mu.Lock()
+	delete(st.runServices, "us-west1/gcpg-relay-vpc-main")
+	st.mu.Unlock()
+
+	// 1. Non-TTY without --force refuses before reconciling stale VPC firewalls.
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "west-sql"}); code == 0 ||
+		!strings.Contains(errOut.String(), "reconcile VPC vpc-main egress firewalls") {
+		t.Fatalf("expected non-TTY refusal for stale multi-region firewalls, code=%d stderr=%q", code, errOut.String())
+	}
+
+	// 2. With --force: reconciles AllowIPv4 down to only us-east1's 10.0.3.10/32.
+	app, out, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "west-sql", "--force"}); code != 0 ||
+		!strings.Contains(out.String(), "reconciled VPC vpc-main egress firewalls (kept endpoints for regions: us-east1)") {
+		t.Fatalf("expected absent-relay multi-region firewall reconcile, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	allowFW := st.firewalls[relay.AllowIPv4FirewallName("vpc-main")]
+	if len(allowFW.DestinationRanges) != 1 || allowFW.DestinationRanges[0] != "10.0.3.10/32" {
+		t.Fatalf("expected AllowIPv4 pruned to [10.0.3.10/32], got %v", allowFW.DestinationRanges)
+	}
+
+	// 3. Re-running destroy without --force on non-TTY is now a clean no-op (firewalls already converged).
+	app, out, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "west-sql"}); code != 0 ||
+		!strings.Contains(out.String(), "already converged for remaining regions (us-east1)") {
+		t.Fatalf("expected converged multi-region absent-relay no-op, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
 }

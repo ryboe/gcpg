@@ -310,10 +310,9 @@ func ReconcileVPCFirewalls(
 	return ReconcileVPCFirewallsForRegions(ctx, client, project, projNum, vpc, activeRegions, activeRegion, cachedActiveRegionEndpoints)
 }
 
-// ReconcileVPCFirewallsForRegions unions DB endpoint /32 & /128 CIDRs across
-// activeRegions on vpc and reconciles the 4 VPC egress firewall rules
-// (deleting/omitting any ALLOW rule whose IP family has 0 endpoints).
-func ReconcileVPCFirewallsForRegions(
+// PlanVPCFirewallsForRegions unions DB endpoint /32 & /128 CIDRs across
+// activeRegions on vpc and computes the desired dual-stack VPC egress firewall plan.
+func PlanVPCFirewallsForRegions(
 	ctx context.Context,
 	client *gcp.Client,
 	project, projNum, vpc string,
@@ -349,8 +348,25 @@ func ReconcileVPCFirewallsForRegions(
 		v6 = append(v6, ep.IPv6CIDRs...)
 	}
 
-	plan := PlanFirewalls(project, vpc, v4, v6)
-	if err := applyFirewallPlan(ctx, client, project, projNum, vpc, plan); err != nil {
+	return PlanFirewalls(project, vpc, v4, v6), nil
+}
+
+// ReconcileVPCFirewallsForRegions unions DB endpoint /32 & /128 CIDRs across
+// activeRegions on vpc and reconciles the 4 VPC egress firewall rules
+// (deleting/omitting any ALLOW rule whose IP family has 0 endpoints).
+func ReconcileVPCFirewallsForRegions(
+	ctx context.Context,
+	client *gcp.Client,
+	project, projNum, vpc string,
+	activeRegions []string,
+	cachedRegion string,
+	cachedEndpoints *EndpointSet,
+) (FirewallPlan, error) {
+	plan, err := PlanVPCFirewallsForRegions(ctx, client, project, projNum, vpc, activeRegions, cachedRegion, cachedEndpoints)
+	if err != nil {
+		return FirewallPlan{}, err
+	}
+	if err := ApplyVPCFirewallPlan(ctx, client, project, projNum, vpc, plan); err != nil {
 		return FirewallPlan{}, err
 	}
 	return plan, nil
@@ -367,7 +383,9 @@ func countUncachedRegions(regions []string, cachedRegion string, hasCache bool) 
 	return n
 }
 
-func applyFirewallPlan(ctx context.Context, client *gcp.Client, project, projNum, vpc string, plan FirewallPlan) error {
+// ApplyVPCFirewallPlan applies plan to GCP Compute Engine firewalls fail-closed
+// (reconciling DENY-ALL rules before ALLOW rules).
+func ApplyVPCFirewallPlan(ctx context.Context, client *gcp.Client, project, projNum, vpc string, plan FirewallPlan) error {
 	// Reconcile DENY-ALL rules before ALLOW rules so the VPC tag is always fail-closed.
 	if err := reconcileRequiredRule(ctx, client, project, projNum, vpc, plan.DenyIPv4); err != nil {
 		return err
@@ -382,6 +400,65 @@ func applyFirewallPlan(ctx context.Context, client *gcp.Client, project, projNum
 		return err
 	}
 	return nil
+}
+
+// FirewallPlanDrifted inspects live VPC firewalls against plan without mutating
+// them. It returns an error if any existing managed firewall fails immutable-field
+// or cross-VPC ownership validation.
+func FirewallPlanDrifted(ctx context.Context, client *gcp.Client, project, projNum, vpc string, plan FirewallPlan) (bool, error) {
+	drifted := false
+	for _, desired := range []gcp.Firewall{plan.DenyIPv4, plan.DenyIPv6} {
+		d, err := requiredFirewallDrifted(ctx, client, project, projNum, vpc, desired)
+		if err != nil {
+			return false, err
+		}
+		drifted = drifted || d
+	}
+	for _, opt := range []struct {
+		name    string
+		desired *gcp.Firewall
+	}{
+		{name: AllowIPv4FirewallName(vpc), desired: plan.AllowIPv4},
+		{name: AllowIPv6FirewallName(vpc), desired: plan.AllowIPv6},
+	} {
+		d, err := optionalAllowFirewallDrifted(ctx, client, project, projNum, vpc, opt.name, opt.desired)
+		if err != nil {
+			return false, err
+		}
+		drifted = drifted || d
+	}
+	return drifted, nil
+}
+
+func requiredFirewallDrifted(ctx context.Context, client *gcp.Client, project, projNum, vpc string, desired gcp.Firewall) (bool, error) {
+	existing, err := client.GetFirewall(ctx, project, desired.Name)
+	if err != nil {
+		if gcp.IsNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("get firewall %s: %w", desired.Name, err)
+	}
+	if err := validateFirewallImmutableFields(existing, desired, project, projNum, vpc); err != nil {
+		return false, err
+	}
+	return !FirewallMatches(existing, desired, project, projNum, vpc), nil
+}
+
+func optionalAllowFirewallDrifted(ctx context.Context, client *gcp.Client, project, projNum, vpc, name string, desired *gcp.Firewall) (bool, error) {
+	if desired == nil || len(desired.DestinationRanges) == 0 {
+		existing, err := client.GetFirewall(ctx, project, name)
+		if err != nil {
+			if gcp.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("inspect empty-family allow firewall %s: %w", name, err)
+		}
+		if !FirewallNetworkMatches(existing.Network, project, projNum, vpc) {
+			return false, fmt.Errorf("firewall %q is attached to network %q, not VPC %q (refusing to modify or delete cross-VPC rule)", name, existing.Network, vpc)
+		}
+		return true, nil
+	}
+	return requiredFirewallDrifted(ctx, client, project, projNum, vpc, *desired)
 }
 
 func reconcileOptionalAllowRule(ctx context.Context, client *gcp.Client, project, projNum, vpc, name string, desired *gcp.Firewall) error {
@@ -470,16 +547,39 @@ func buildFirewallPatch(desired gcp.Firewall) gcp.Firewall {
 	}
 }
 
-// DeleteVPCFirewalls deletes all 4 gcpg-managed VPC egress firewall rules
-// after verifying each existing rule belongs to (project, vpc).
-func DeleteVPCFirewalls(ctx context.Context, client *gcp.Client, project, projNum, vpc string) error {
-	names := []string{
+func managedVPCFirewallNames(vpc string) []string {
+	return []string{
 		AllowIPv4FirewallName(vpc),
 		DenyIPv4FirewallName(vpc),
 		AllowIPv6FirewallName(vpc),
 		DenyIPv6FirewallName(vpc),
 	}
-	for _, name := range names {
+}
+
+// ListManagedVPCFirewalls returns the names of any existing gcpg-managed
+// egress firewall rules for vpc after verifying each belongs to (project, vpc).
+func ListManagedVPCFirewalls(ctx context.Context, client *gcp.Client, project, projNum, vpc string) ([]string, error) {
+	var existingNames []string
+	for _, name := range managedVPCFirewallNames(vpc) {
+		existing, err := client.GetFirewall(ctx, project, name)
+		if err != nil {
+			if gcp.IsNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect firewall %s: %w", name, err)
+		}
+		if !FirewallNetworkMatches(existing.Network, project, projNum, vpc) {
+			return nil, fmt.Errorf("firewall %q is attached to network %q, not VPC %q (refusing to modify or delete cross-VPC rule)", name, existing.Network, vpc)
+		}
+		existingNames = append(existingNames, name)
+	}
+	return existingNames, nil
+}
+
+// DeleteVPCFirewalls deletes all 4 gcpg-managed VPC egress firewall rules
+// after verifying each existing rule belongs to (project, vpc).
+func DeleteVPCFirewalls(ctx context.Context, client *gcp.Client, project, projNum, vpc string) error {
+	for _, name := range managedVPCFirewallNames(vpc) {
 		existing, err := client.GetFirewall(ctx, project, name)
 		if err != nil {
 			if gcp.IsNotFound(err) {

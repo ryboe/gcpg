@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"slices"
@@ -17,7 +18,7 @@ type relayCmd struct {
 	Create  relayCreateCmd  `cmd:"" help:"Idempotently create or reconcile a Cloud Run relay and VPC firewalls."`
 	List    relayListCmd    `cmd:"" help:"List gcpg-managed Cloud Run relays."`
 	Status  relayStatusCmd  `cmd:"" help:"Show detailed health, audiences, allowlist, and firewall status for a relay."`
-	Destroy relayDestroyCmd `cmd:"" help:"Destroy a Cloud Run relay service and clean up VPC egress firewalls."`
+	Destroy relayDestroyCmd `cmd:"" help:"Idempotently destroy a Cloud Run relay service and clean up VPC egress firewalls."`
 }
 
 type relayCreateCmd struct {
@@ -413,7 +414,7 @@ func (c *relayDestroyCmd) Run(rc *runContext) error {
 	svc, err := tc.Client.GetCloudRunService(rc.ctx, dt.Target.Project, dt.Target.Region, serviceID)
 	if err != nil {
 		if gcp.IsNotFound(err) {
-			return fmt.Errorf("relay %s does not exist in %s/%s", serviceID, dt.Target.Project, dt.Target.Region)
+			return c.reconcileAbsentRelay(rc, tc, serviceID)
 		}
 		return err
 	}
@@ -434,43 +435,185 @@ func (c *relayDestroyCmd) Run(rc *runContext) error {
 		}
 	}
 
-	if err := tc.Client.DeleteCloudRunService(rc.ctx, dt.Target.Project, dt.Target.Region, serviceID); err != nil {
-		return fmt.Errorf("delete Cloud Run relay %s: %w", serviceID, err)
+	deletedService, err := deleteRelayService(rc.ctx, tc.Client, dt, serviceID)
+	if err != nil {
+		return err
 	}
 
+	return finishRelayFirewallCleanup(rc, tc, serviceID, deletedService)
+}
+
+func deleteRelayService(ctx context.Context, client *gcp.Client, dt relay.DiscoveredTarget, serviceID string) (bool, error) {
+	if err := client.DeleteCloudRunService(ctx, dt.Target.Project, dt.Target.Region, serviceID); err != nil {
+		if gcp.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("delete Cloud Run relay %s: %w", serviceID, err)
+	}
+	return true, nil
+}
+
+func finishRelayFirewallCleanup(rc *runContext, tc targetContext, serviceID string, deletedService bool) error {
+	dt := tc.Discovered
 	remainingRegions, err := relay.DiscoverActiveRelayRegionsForVPC(rc.ctx, tc.Client, dt.Target.Project, dt.VPC)
 	if err != nil {
-		return fmt.Errorf("relay %s deleted, but failed to check remaining regional relays on VPC %s: %w", serviceID, dt.VPC, err)
+		return fmt.Errorf("%s, but failed to check remaining regional relays on VPC %s: %w",
+			relayDeleteStatePhrase(serviceID, deletedService), dt.VPC, err)
 	}
+
 	w := rc.app.Stdout
 	if len(remainingRegions) > 0 {
 		if _, err := relay.ReconcileVPCFirewallsForRegions(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC, remainingRegions, "", nil); err != nil {
-			return fmt.Errorf("relay %s deleted, but failed to reconcile VPC firewalls for remaining regions %v: %w", serviceID, remainingRegions, err)
+			return fmt.Errorf("%s, but failed to reconcile VPC firewalls for remaining regions %v: %w",
+				relayDeleteStatePhrase(serviceID, deletedService), remainingRegions, err)
 		}
-		msg := fmt.Sprintf("Destroyed Cloud Run relay %s and pruned VPC %s egress firewalls (kept endpoints for regions: %s)",
-			serviceID, dt.VPC, strings.Join(remainingRegions, ", "))
-		_, _ = fmt.Fprintln(w, rc.app.formatBold(w, msg))
-	} else {
-		if err := relay.DeleteVPCFirewalls(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC); err != nil {
-			return fmt.Errorf("relay %s deleted, but failed to delete VPC %s egress firewalls: %w", serviceID, dt.VPC, err)
-		}
-		msg := fmt.Sprintf("Destroyed Cloud Run relay %s and deleted VPC %s egress firewalls", serviceID, dt.VPC)
-		_, _ = fmt.Fprintln(w, rc.app.formatBold(w, msg))
+		printRelayDestroySummary(rc.app, w, dt, serviceID, deletedService, remainingRegions)
+		return nil
 	}
-	retained := fmt.Sprintf("Retained shared zero-role service account %s to avoid GCP 30-day soft-delete collisions.",
-		relay.ServiceAccountEmail(dt.Target.Project))
-	_, _ = fmt.Fprintln(w, rc.app.formatDim(w, retained))
+
+	if err := relay.DeleteVPCFirewalls(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC); err != nil {
+		return fmt.Errorf("%s, but failed to delete VPC %s egress firewalls: %w",
+			relayDeleteStatePhrase(serviceID, deletedService), dt.VPC, err)
+	}
+	printRelayDestroySummary(rc.app, w, dt, serviceID, deletedService, nil)
 	return nil
 }
 
-func confirmRelayDestruction(rc *runContext, tc targetContext, svc gcp.CloudRunService, serviceID string) (bool, error) {
-	warnings := collectSharedRelayWarnings(rc, tc, svc)
-	printRelayDestroyNotice(rc.app, rc.app.Stderr, tc.Discovered, serviceID, warnings)
-
-	if !rc.app.IsTTY() {
-		return false, nonInteractiveDestroyError(serviceID, len(warnings) > 0)
+func relayDeleteStatePhrase(serviceID string, deletedService bool) string {
+	if deletedService {
+		return fmt.Sprintf("relay %s deleted", serviceID)
 	}
-	ok, err := confirmInteractive(rc.app, fmt.Sprintf("Destroy Cloud Run relay %s?", serviceID))
+	return fmt.Sprintf("relay %s was already absent", serviceID)
+}
+
+func printRelayDestroySummary(app *App, w io.Writer, dt relay.DiscoveredTarget, serviceID string, deletedService bool, remainingRegions []string) {
+	var msg string
+	switch {
+	case deletedService && len(remainingRegions) > 0:
+		msg = fmt.Sprintf("Destroyed Cloud Run relay %s and pruned VPC %s egress firewalls (kept endpoints for regions: %s)",
+			serviceID, dt.VPC, strings.Join(remainingRegions, ", "))
+	case deletedService:
+		msg = fmt.Sprintf("Destroyed Cloud Run relay %s and deleted VPC %s egress firewalls", serviceID, dt.VPC)
+	case len(remainingRegions) > 0:
+		msg = fmt.Sprintf("Relay %s (%s/%s) was already absent; pruned VPC %s egress firewalls (kept endpoints for regions: %s)",
+			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, strings.Join(remainingRegions, ", "))
+	default:
+		msg = fmt.Sprintf("Relay %s (%s/%s) was already absent; deleted VPC %s egress firewalls",
+			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC)
+	}
+	_, _ = fmt.Fprintln(w, app.formatBold(w, msg))
+	retained := fmt.Sprintf("Retained shared zero-role service account %s to avoid GCP 30-day soft-delete collisions.",
+		relay.ServiceAccountEmail(dt.Target.Project))
+	_, _ = fmt.Fprintln(w, app.formatDim(w, retained))
+}
+
+func (c *relayDestroyCmd) reconcileAbsentRelay(rc *runContext, tc targetContext, serviceID string) error {
+	dt := tc.Discovered
+	remainingRegions, err := relay.DiscoverActiveRelayRegionsForVPC(rc.ctx, tc.Client, dt.Target.Project, dt.VPC)
+	if err != nil {
+		return fmt.Errorf("relay %s is absent in %s/%s, but failed to check remaining regional relays on VPC %s: %w",
+			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, err)
+	}
+	if len(remainingRegions) > 0 {
+		return c.reconcileAbsentRelayWithRemainingRegions(rc, tc, serviceID, remainingRegions)
+	}
+	return c.cleanupOrphanedVPCFirewalls(rc, tc, serviceID)
+}
+
+func (c *relayDestroyCmd) cleanupOrphanedVPCFirewalls(rc *runContext, tc targetContext, serviceID string) error {
+	dt := tc.Discovered
+	orphaned, err := relay.ListManagedVPCFirewalls(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC)
+	if err != nil {
+		return err
+	}
+	w := rc.app.Stdout
+	if len(orphaned) == 0 {
+		_, _ = fmt.Fprintf(w, "Relay %s (%s/%s) is already absent; nothing to destroy\n",
+			serviceID, dt.Target.Project, dt.Target.Region)
+		return nil
+	}
+
+	if !c.Force {
+		proceed, err := confirmOrphanedFirewallCleanup(rc, dt, serviceID, orphaned)
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			return nil
+		}
+	}
+
+	if err := relay.DeleteVPCFirewalls(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC); err != nil {
+		return fmt.Errorf("relay %s is absent in %s/%s, but failed to delete orphaned VPC %s egress firewalls: %w",
+			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, err)
+	}
+	msg := fmt.Sprintf("Relay %s (%s/%s) was already absent; deleted orphaned VPC %s egress firewalls",
+		serviceID, dt.Target.Project, dt.Target.Region, dt.VPC)
+	_, _ = fmt.Fprintln(w, rc.app.formatBold(w, msg))
+	return nil
+}
+
+func (c *relayDestroyCmd) reconcileAbsentRelayWithRemainingRegions(rc *runContext, tc targetContext, serviceID string, remainingRegions []string) error {
+	dt := tc.Discovered
+	plan, err := relay.PlanVPCFirewallsForRegions(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC, remainingRegions, "", nil)
+	if err != nil {
+		return fmt.Errorf("relay %s is absent in %s/%s, but failed to plan VPC firewalls for remaining regions %v: %w",
+			serviceID, dt.Target.Project, dt.Target.Region, remainingRegions, err)
+	}
+	drifted, err := relay.FirewallPlanDrifted(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC, plan)
+	if err != nil {
+		return err
+	}
+	w := rc.app.Stdout
+	if !drifted {
+		_, _ = fmt.Fprintf(w, "Relay %s (%s/%s) is already absent; VPC %s egress firewalls are already converged for remaining regions (%s)\n",
+			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, strings.Join(remainingRegions, ", "))
+		return nil
+	}
+
+	if !c.Force {
+		proceed, err := confirmRemainingFirewallReconcile(rc, dt, serviceID, remainingRegions)
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			return nil
+		}
+	}
+
+	if err := relay.ApplyVPCFirewallPlan(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC, plan); err != nil {
+		return fmt.Errorf("relay %s is absent in %s/%s, but failed to reconcile VPC firewalls for remaining regions %v: %w",
+			serviceID, dt.Target.Project, dt.Target.Region, remainingRegions, err)
+	}
+	msg := fmt.Sprintf("Relay %s (%s/%s) was already absent; reconciled VPC %s egress firewalls (kept endpoints for regions: %s)",
+		serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, strings.Join(remainingRegions, ", "))
+	_, _ = fmt.Fprintln(w, rc.app.formatBold(w, msg))
+	return nil
+}
+
+func confirmOrphanedFirewallCleanup(rc *runContext, dt relay.DiscoveredTarget, serviceID string, orphaned []string) (bool, error) {
+	_, _ = fmt.Fprintf(rc.app.Stderr, "Cloud Run relay %s (%s/%s) is already absent, but %d orphaned VPC %s egress firewall rule(s) remain (%s).\n",
+		serviceID, dt.Target.Project, dt.Target.Region, len(orphaned), dt.VPC, sanitizeJoin(orphaned, ", "))
+	return confirmMutationPrompt(rc,
+		fmt.Errorf("refusing to delete orphaned VPC %s egress firewalls on non-interactive stdin (pass --force to proceed)", dt.VPC),
+		fmt.Sprintf("Delete orphaned VPC %s egress firewalls?", dt.VPC),
+	)
+}
+
+func confirmRemainingFirewallReconcile(rc *runContext, dt relay.DiscoveredTarget, serviceID string, remainingRegions []string) (bool, error) {
+	_, _ = fmt.Fprintf(rc.app.Stderr, "Cloud Run relay %s (%s/%s) is already absent, but VPC %s egress firewalls still need reconciliation for remaining regions (%s).\n",
+		serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, strings.Join(remainingRegions, ", "))
+	return confirmMutationPrompt(rc,
+		fmt.Errorf("refusing to reconcile VPC %s egress firewalls on non-interactive stdin (pass --force to proceed)", dt.VPC),
+		fmt.Sprintf("Reconcile VPC %s egress firewalls?", dt.VPC),
+	)
+}
+
+func confirmMutationPrompt(rc *runContext, nonTTYErr error, prompt string) (bool, error) {
+	if !rc.app.IsTTY() {
+		return false, nonTTYErr
+	}
+	ok, err := confirmInteractive(rc.app, prompt)
 	if err != nil {
 		return false, err
 	}
@@ -479,6 +622,12 @@ func confirmRelayDestruction(rc *runContext, tc targetContext, svc gcp.CloudRunS
 		return false, nil
 	}
 	return true, nil
+}
+
+func confirmRelayDestruction(rc *runContext, tc targetContext, svc gcp.CloudRunService, serviceID string) (bool, error) {
+	warnings := collectSharedRelayWarnings(rc, tc, svc)
+	printRelayDestroyNotice(rc.app, rc.app.Stderr, tc.Discovered, serviceID, warnings)
+	return confirmMutationPrompt(rc, nonInteractiveDestroyError(serviceID, len(warnings) > 0), fmt.Sprintf("Destroy Cloud Run relay %s?", serviceID))
 }
 
 func printRelayDestroyNotice(app *App, w io.Writer, dt relay.DiscoveredTarget, serviceID string, warnings []string) {
