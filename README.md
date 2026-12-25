@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logo_dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/logo_light.png">
-  <img alt="gcpg - Secure connections to AlloyDB and Cloud SQL dbs" src="docs/logo_light.png" width="280">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo_dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/logo_light.jpg">
+  <img alt="gcpg - Secure connections to AlloyDB and Cloud SQL dbs" src="docs/logo_light.jpg" width="280">
 </picture>
 
 # gcpg
