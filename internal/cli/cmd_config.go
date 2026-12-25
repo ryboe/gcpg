@@ -172,7 +172,8 @@ func formatEquivalentAddCmd(target string, name, connURI, dbName, credsPath, pgO
 }
 
 type removeCmd struct {
-	Target string `arg:"" help:"Instance friendly name or connection URI to remove."`
+	Target   string `arg:"" help:"Instance friendly name or connection URI to remove."`
+	IfExists bool   `name:"if-exists" help:"Succeed as a no-op if the target does not exist in config.yaml."`
 }
 
 func (c *removeCmd) Run(rc *runContext) error {
@@ -183,6 +184,10 @@ func (c *removeCmd) Run(rc *runContext) error {
 	removed, err := loaded.RemoveInstance(c.Target)
 	if err != nil {
 		if errors.Is(err, config.ErrTargetNotFound) {
+			if c.IfExists {
+				_, _ = fmt.Fprintf(rc.app.Stdout, "Instance %q not found in %s (nothing to remove)\n", c.Target, loaded.Path)
+				return nil
+			}
 			return fmt.Errorf("instance %q not found in %s", c.Target, loaded.Path)
 		}
 		return err

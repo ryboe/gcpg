@@ -2416,6 +2416,66 @@ func TestConnectFailFastAndRelayOwnershipProtection(t *testing.T) {
 	}
 }
 
+func TestConfigRemoveIfExists(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	srv := newFakeGCPServer(t, newBaseFakeGCPState())
+	defer srv.Close()
+
+	// 1. Missing config file: strict remove fails; --if-exists succeeds without creating config.yaml.
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "remove", "missing"}); code == 0 || !strings.Contains(errOut.String(), "not found") {
+		t.Fatalf("expected strict remove on missing config to fail, code=%d stderr=%q", code, errOut.String())
+	}
+
+	app, out, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "remove", "missing", "--if-exists"}); code != 0 || !strings.Contains(out.String(), "nothing to remove") {
+		t.Fatalf("expected --if-exists remove on missing config to succeed, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(cfgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing config file not to be created by --if-exists, stat err=%v", err)
+	}
+
+	// 2. Add, remove, then re-run remove with --if-exists (no-op) vs without (error).
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-sql", "--connection-uri", "proj-a:us-west1:sql-1",
+	}); code != 0 {
+		t.Fatalf("config add failed: %s", errOut.String())
+	}
+	app, out, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "remove", "my-sql", "--if-exists"}); code != 0 || !strings.Contains(out.String(), "Removed") {
+		t.Fatalf("first config remove --if-exists failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	app, out, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "remove", "my-sql", "--if-exists"}); code != 0 || !strings.Contains(out.String(), "nothing to remove") {
+		t.Fatalf("second config remove --if-exists should be a no-op: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "remove", "my-sql"}); code == 0 || !strings.Contains(errOut.String(), "not found") {
+		t.Fatalf("strict config remove after deletion should fail: code=%d stderr=%q", code, errOut.String())
+	}
+
+	// 3. Ambiguous raw URI MUST still error even with --if-exists.
+	for _, pair := range [][2]string{{"db-a", "app"}, {"db-b", "analytics"}} {
+		app, _, errOut = newTestApp(srv, "", false)
+		if code := app.Run(context.Background(), []string{
+			"--config", cfgPath, "config", "add", pair[0],
+			"--connection-uri", "proj-a:us-west1:sql-1", "--db-name", pair[1],
+		}); code != 0 {
+			t.Fatalf("config add %s failed: %s", pair[0], errOut.String())
+		}
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "remove", "proj-a:us-west1:sql-1", "--if-exists",
+	}); code == 0 || !strings.Contains(errOut.String(), "ambiguous connection URI") {
+		t.Fatalf("expected ambiguous URI error even with --if-exists, code=%d stderr=%q", code, errOut.String())
+	}
+}
+
 func TestRelayDestroyIdempotentAndOrphanRecovery(t *testing.T) {
 	t.Parallel()
 
