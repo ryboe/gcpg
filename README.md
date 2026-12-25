@@ -320,7 +320,7 @@ GOOS=linux GOARCH=arm64 go build -o gcpg ./cmd/gcpg
 ### Build Relay Image From Source
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o gcpg-relay ./cmd/gcpg-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -trimpath -o gcpg-relay ./cmd/gcpg-relay
 docker image build --platform linux/amd64 -t <region>-docker.pkg.dev/<project>/gcpg/gcpg-relay:<tag> .
 ```
 

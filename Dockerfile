@@ -10,7 +10,7 @@ RUN go mod download
 COPY cmd/gcpg-relay ./cmd/gcpg-relay
 COPY internal/relayserver ./internal/relayserver
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 \
     go build -trimpath -ldflags="-s -w" -o /out/gcpg-relay ./cmd/gcpg-relay
 
 FROM scratch
