@@ -6,6 +6,8 @@
 
 # gcpg
 
+[![govulncheck](https://github.com/ryboe/gcpg/actions/workflows/govulncheck.yml/badge.svg?branch=main)](https://github.com/ryboe/gcpg/actions/workflows/govulncheck.yml?query=branch%3Amain)
+
 Securely connect to a **Google Cloud SQL** or **AlloyDB** Postgres dbs that have
 a _private IP only_. Authenticate using your **IAM identity** (e.g. `peter.parker@company.com`).
 
