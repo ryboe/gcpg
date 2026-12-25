@@ -1005,6 +1005,7 @@ func TestRelayLifecycleStatusJSONAndSharedRemovalSafety(t *testing.T) {
 	}
 
 	app, out, _ = newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
 	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "list", "--project", "proj-a", "--json"}); code != 0 {
 		t.Fatalf("relay list --project failed")
 	}
@@ -1720,6 +1721,7 @@ func TestMediumFixesFailClosedOrderRegionCheckCredCacheAnd403Remediation(t *test
 
 	// M5: wrong region for Cloud SQL must fail fast with corrected URI.
 	app, out, _ := newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
 	if code := app.Run(context.Background(), []string{"--config", cfgPath, "status", "proj-a:us-east1:sql-1", "--json"}); code == 0 || !strings.Contains(out.String(), "proj-a:us-west1:sql-1") {
 		t.Fatalf("expected M5 region mismatch error with corrected URI, code=%d out=%s", code, out.String())
 	}

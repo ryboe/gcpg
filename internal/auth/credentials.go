@@ -40,12 +40,14 @@ type rawADCFile struct {
 	TokenURI     string `json:"token_uri"`
 }
 
-// Options allows overriding OAuth/OIDC endpoints and HTTP transport in tests.
+// Options allows overriding OAuth/OIDC endpoints, default ADC fallback path,
+// and HTTP transport in tests.
 type Options struct {
-	TokenURL    string
-	UserinfoURL string
-	HTTPClient  *http.Client
-	Now         func() time.Time
+	TokenURL       string
+	UserinfoURL    string
+	DefaultADCPath string
+	HTTPClient     *http.Client
+	Now            func() time.Time
 }
 
 type cachedToken struct {
@@ -105,11 +107,22 @@ func resolveCredentialPath(
 	getenv func(string) string,
 	userHome func() (string, error),
 ) (string, error) {
+	return resolveCredentialPathWithDefault(configCredsPath, "", getenv, userHome)
+}
+
+func resolveCredentialPathWithDefault(
+	configCredsPath, defaultADCPath string,
+	getenv func(string) string,
+	userHome func() (string, error),
+) (string, error) {
 	if envPath := getenv("GOOGLE_APPLICATION_CREDENTIALS"); envPath != "" {
 		return expandHomeWith(envPath, userHome)
 	}
 	if configCredsPath != "" {
 		return expandHomeWith(configCredsPath, userHome)
+	}
+	if defaultADCPath != "" {
+		return expandHomeWith(defaultADCPath, userHome)
 	}
 	if cfgDir := getenv("CLOUDSDK_CONFIG"); cfgDir != "" {
 		expanded, err := expandHomeWith(cfgDir, userHome)
@@ -143,7 +156,7 @@ func expandHomeWith(path string, userHome func() (string, error)) (string, error
 // It inspects file.Stat() on the open descriptor and records a non-blocking
 // permission warning if mode.Perm()&0o077 != 0.
 func Load(configCredsPath string, opts Options) (*Credentials, error) {
-	path, err := ResolveCredentialPath(configCredsPath)
+	path, err := resolveCredentialPathWithDefault(configCredsPath, opts.DefaultADCPath, os.Getenv, os.UserHomeDir)
 	if err != nil {
 		return nil, err
 	}
