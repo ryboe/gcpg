@@ -425,6 +425,15 @@ func TestResolveCredentialPathPrecedence(t *testing.T) {
 	if got, err := resolveCredentialPath("", envEmpty, fakeHome); err != nil || got != "/home/alice/.config/gcloud/application_default_credentials.json" {
 		t.Fatalf("default ADC path failed: got %q err=%v", got, err)
 	}
+	if got, err := resolveCredentialPathWithDefault("", "/tmp/fake-adc.json", envGcloud, fakeHome); err != nil || got != "/tmp/fake-adc.json" {
+		t.Fatalf("DefaultADCPath override failed: got %q err=%v", got, err)
+	}
+	if got, err := resolveCredentialPathWithDefault("~/cfg.json", "/tmp/fake-adc.json", envGcloud, fakeHome); err != nil || got != "/home/alice/cfg.json" {
+		t.Fatalf("config credentials_path must take precedence over DefaultADCPath: got %q err=%v", got, err)
+	}
+	if got, err := resolveCredentialPathWithDefault("~/cfg.json", "/tmp/fake-adc.json", envAll, fakeHome); err != nil || got != "/home/alice/env-sa.json" {
+		t.Fatalf("GOOGLE_APPLICATION_CREDENTIALS must take precedence over DefaultADCPath: got %q err=%v", got, err)
+	}
 }
 
 func TestTokenRefreshRejectsMalformed200AndDoesNotServeStaleCachedTokens(t *testing.T) {
