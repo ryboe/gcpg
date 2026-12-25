@@ -12,16 +12,16 @@ a _private IP only_. Authenticate using your **IAM identity** (e.g. `peter.parke
 ## The Problem
 
 You shouldn't give your db instance a public IP because that exposes it to
-constant hacking attempts from the public internet. But then how can you connect
-to it from your laptop?
+constant hacking attempts from the public internet. But without a public IP, how
+can you connect to it from your laptop?
 
 Google has a few options for you but they are all a pain in the ass to set up.
-That's where `gcpg` comes in. It automates the _least worst_ method of tunneling
-into your VPC and forwarding traffic to the private db. First, it will create a
+`gcpg` helps with this. It automates the _least worst_ method of tunneling into
+your VPC and forwarding traffic to the private db. First, it will create a
 hardened relay server on Cloud Run (`gcpg relay create`). Then it will create an
 encrypted tunnel from your machine, through the relay, to the db (`gcpg connect`).
 It will drop you into a `psql` session by default, but you can use it with any
-Postgres client including GUIs. You'll be authenticated as your IAM identity,
+Postgres client (including GUIs). You'll be authenticated as your IAM identity,
 so if you break anything there's an audit trail.
 
 For details, read the [How It Works](#how-it-works) section below.
@@ -46,6 +46,17 @@ brew install gcpg # or apt-get, pacman, etc.
 
 # create ADC creds
 gcloud auth application-default login
+
+# enable all APIs required for relay creation.
+# you can omit either sqladmin or alloydb if you're not using it)
+gcloud services enable \
+  run.googleapis.com \
+  compute.googleapis.com \
+  iam.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  sqladmin.googleapis.com \
+  alloydb.googleapis.com \
+  --project=my-project
 
 # store db info in the config (i.e. ~/.config/gcpg/config.yaml)
 gcpg config add my-cloud-sql-db \
@@ -72,6 +83,50 @@ gcpg connect my-cloud-sql-db -- pgcli -c 'SELECT 1;'
 gcpg proxy my-cloud-sql-db # binds a stable per-target port on 127.0.0.1 (or pass --port=15432)
 ```
 
+## Requirements
+
+1. **OS:** macOS (Apple Silicon) or Linux (`amd64` / `arm64`).
+2. **Database & VPC:** A **Cloud SQL** or **AlloyDB** PostgreSQL instance with a
+   private IP (PSA or PSC) in a VPC containing an eligible subnet (`/26` or
+   larger IPv4 range) for Cloud Run Direct VPC Egress.
+3. **IAM database authentication flag enabled:**
+   - **Cloud SQL:** `cloudsql.iam_authentication=on` _(covers both individual
+     and group IAM auth)_.
+   - **AlloyDB:** `alloydb.iam_authentication=on` _(plus
+     `alloydb.iam_group_authentication=on` for group IAM auth)_.
+   - Enable these in Terraform/IaC or the Cloud Console (**WARNING:** toggling
+     database flags restarts the instance, and `gcloud --database-flags`
+     replaces all existing flags rather than merging them).
+4. **IAM group (strongly recommended) or individual user created in the
+   database, with PostgreSQL privileges granted:**
+   - **Cloud SQL:**
+     `gcloud sql users create <GROUP_EMAIL> --instance=<INST> --project=<PROJECT_ID> --type=CLOUD_IAM_GROUP`
+     _(or `--type=CLOUD_IAM_USER` for an individual user)_.
+   - **AlloyDB:**
+     `gcloud alloydb users create <GROUP_EMAIL> --cluster=<CLUSTER> --region=<REGION> --project=<PROJECT_ID> --type=IAM_GROUP`
+     _(or `--type=IAM_BASED` for an individual user)_.
+   - Grant the required PostgreSQL privileges inside the database
+     (`GRANT USAGE ON SCHEMA ...`, `GRANT SELECT ...`, etc. on the group role or
+     user).
+5. **GCP APIs:** Required APIs enabled in the GCP project hosting your
+   database(s) and relay. See [Required GCP APIs](#required-gcp-apis).
+6. **IAM roles:** Appropriate GCP IAM roles granted for relay administration
+   and database access. See [Required IAM Roles](#required-iam-roles).
+7. **Local tools:** Google Cloud credentials (`gcloud auth application-default login`
+   or a Service Account JSON key via `--credentials-path`), plus `psql` (or
+   another Postgres CLI/GUI client).
+
+### Strongly Recommended
+
+- **Enable IAM Group Authentication:** Rather than creating, granting, and
+  revoking individual PostgreSQL users on every instance as teammates join or
+  leave, bind GCP IAM roles to `--member=group:<GROUP_EMAIL>` and use **IAM
+  Group Authentication** on the database (see Requirements 3 and 4 above).
+  Access is managed centrally in Google Workspace / Cloud Identity groups, new
+  group members get database access automatically on first login, and every
+  session is still authenticated and audited under the developer's individual
+  IAM identity.
+
 ## How It Works
 
 ![Diagram of how gcpg connects your laptop to a private PostgreSQL database through a zero-role Cloud Run relay and scoped VPC egress firewall](docs/architecture.jpg)
@@ -94,45 +149,19 @@ gcpg proxy my-cloud-sql-db # binds a stable per-target port on 127.0.0.1 (or pas
 
 ---
 
-TODO: move this to a wiki
-
 ## Required GCP APIs
 
 Enable these APIs in the GCP project hosting your database(s) and relay.
 
-### 1. APIs for Creating / Managing the Relay (`gcpg relay create`, `gcpg relay destroy`)
-
-| API                                                            | Purpose                                                                                                       | When Required                                                                                                          |
-| :------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------------- |
-| `run.googleapis.com`                                           | Create, patch, list, and delete `gcpg-relay-<vpc>` Cloud Run v2 services and enumerate regions                | Always                                                                                                                 |
-| `compute.googleapis.com`                                       | List VPC subnets & PSC forwarding rules; create, patch, inspect, and delete scoped VPC egress firewalls       | Always                                                                                                                 |
-| `iam.googleapis.com`                                           | Idempotently create the zero-role `gcpg-relay@<project>.iam.gserviceaccount.com` runtime service account      | Always                                                                                                                 |
-| `cloudresourcemanager.googleapis.com`                          | Resolve project number for numeric-ID VPC `selfLink` matching                                                 | Always                                                                                                                 |
-| `sqladmin.googleapis.com`                                      | Discover Cloud SQL PostgreSQL endpoints in the VPC for `GCPG_ALLOWED_TARGETS` and `/32`/`/128` firewall rules | Required for Cloud SQL targets _(also queried when enabled to discover sibling DBs on the same VPC)_                   |
-| `alloydb.googleapis.com`                                       | Discover AlloyDB PostgreSQL endpoints in the VPC for `GCPG_ALLOWED_TARGETS` and `/32`/`/128` firewall rules   | Required for AlloyDB targets _(also queried when enabled to discover sibling DBs on the same VPC)_                     |
-| `artifactregistry.googleapis.com`, `cloudbuild.googleapis.com` | Build and host a private mirror of the `gcpg-relay` container image                                           | Optional _(only if mirroring your own image with `--image=...` instead of using the default prebuilt `ghcr.io` image)_ |
-
-```bash
-# Enable all APIs needed for relay creation + Cloud SQL and/or AlloyDB
-gcloud services enable \
-  run.googleapis.com \
-  compute.googleapis.com \
-  iam.googleapis.com \
-  cloudresourcemanager.googleapis.com \
-  sqladmin.googleapis.com \
-  alloydb.googleapis.com \
-  --project=<PROJECT_ID>
-```
-
-### 2. APIs for Connecting to a Database (`gcpg connect`, `gcpg proxy`, `gcpg status`)
-
-| API                                   | Purpose                                                                                                                                 | When Required     |
-| :------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------- | :---------------- |
-| `run.googleapis.com`                  | Discover relay URI, verify readiness & `customAudiences`, and test caller `roles/run.invoker` / `roles/run.viewer` in `gcpg status`     | Always            |
-| `compute.googleapis.com`              | Discover PSC forwarding-rule endpoint IPs; inspect Direct VPC Egress subnet and egress firewalls in `gcpg status` / `gcpg relay status` | Always            |
-| `cloudresourcemanager.googleapis.com` | Resolve project number and run project-level `testIamPermissions` in `gcpg status`                                                      | Always            |
-| `sqladmin.googleapis.com`             | Discover Cloud SQL instance metadata and mint ephemeral mTLS certificates & IAM login tokens                                            | Cloud SQL targets |
-| `alloydb.googleapis.com`              | Discover AlloyDB cluster/instance metadata and mint ephemeral mTLS certificates & IAM auth                                              | AlloyDB targets   |
+| API                                   | Purpose                                                                                                                                                                     | When Required                                                                                                          |
+| :------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+| `run.googleapis.com`                  | Create, patch, list, inspect, and delete `gcpg-relay-<vpc>` Cloud Run v2 services; discover relay URI, verify readiness & `customAudiences`, and test relay IAM permissions | Always                                                                                                                 |
+| `compute.googleapis.com`              | List VPC subnets & PSC forwarding rules; create, patch, inspect, and delete scoped VPC egress firewalls                                                                     | Always                                                                                                                 |
+| `cloudresourcemanager.googleapis.com` | Resolve project number for numeric-ID VPC `selfLink` matching and run project-level `testIamPermissions` in `gcpg status`                                                   | Always                                                                                                                 |
+| `iam.googleapis.com`                  | Idempotently create the zero-role `gcpg-relay@<project>.iam.gserviceaccount.com` runtime service account                                                                    | Relay creation (`gcpg relay create`)                                                                                   |
+| `sqladmin.googleapis.com`             | Discover Cloud SQL PostgreSQL endpoints/metadata (for `GCPG_ALLOWED_TARGETS` and firewalls) and mint ephemeral mTLS certificates & IAM login tokens                         | Cloud SQL targets _(also queried when enabled to discover sibling DBs on the same VPC)_                                |
+| `alloydb.googleapis.com`              | Discover AlloyDB PostgreSQL endpoints/metadata (for `GCPG_ALLOWED_TARGETS` and firewalls) and mint ephemeral mTLS certificates & IAM auth                                   | AlloyDB targets _(also queried when enabled to discover sibling DBs on the same VPC)_                                  |
+| `artifactregistry.googleapis.com`     | Host a private mirror of the `gcpg-relay` container image                                                                                                                   | Optional _(only if mirroring your own image with `--image=...` instead of using the default prebuilt `ghcr.io` image)_ |
 
 > **Note:** Google's global authentication endpoints (`oauth2.googleapis.com`
 > and `openidconnect.googleapis.com`) are always available and do not require
@@ -163,20 +192,16 @@ These roles are needed only by the administrator or automation that runs
 > `gcpg-relay@<project>.iam.gserviceaccount.com` created by `gcpg` intentionally
 > has **zero IAM roles** attached. Do not grant it any permissions.
 >
-> **First-run least-privilege bootstrap:** If the admin running
-> `gcpg relay create` does not hold project-wide `roles/iam.serviceAccountUser`,
-> either pre-create `gcpg-relay` and bind resource-scoped
-> `roles/iam.serviceAccountUser` first (below), or run `gcpg relay create` once
-> to create the SA, apply the binding, and re-run `gcpg relay create`
-> (idempotent).
+> **First-run least-privilege bootstrap:** `gcpg relay create` automatically
+> creates `gcpg-relay@<project>.iam.gserviceaccount.com`, but intentionally does
+> not modify its IAM policy. If the admin running `gcpg relay create` does not
+> hold project-wide `roles/iam.serviceAccountUser`, run `gcpg relay create` once
+> to create the SA, apply the resource-scoped binding below, and re-run
+> `gcpg relay create` (idempotent).
 
 ```bash
-# Optional first-run bootstrap: pre-create the zero-role relay SA and scope
-# roles/iam.serviceAccountUser ONLY to that SA (never project-wide)
-gcloud iam service-accounts create gcpg-relay \
-  --project=<PROJECT_ID> \
-  --display-name="gcpg Cloud Run Relay (zero-role)"
-
+# Optional (only if the admin does not hold project-wide roles/iam.serviceAccountUser):
+# scope roles/iam.serviceAccountUser ONLY to gcpg-relay after `gcpg relay create` creates it
 gcloud iam service-accounts add-iam-policy-binding \
   gcpg-relay@<PROJECT_ID>.iam.gserviceaccount.com \
   --project=<PROJECT_ID> \
@@ -242,37 +267,23 @@ for role in roles/alloydb.client roles/alloydb.databaseUser; do
 done
 ```
 
-### 3. In-Database Prerequisites
-
-In addition to GCP IAM roles, each PostgreSQL instance needs:
-
-- **IAM auth flag enabled:** `cloudsql.iam_authentication=on` (Cloud SQL) or
-  `alloydb.iam_authentication=on` (AlloyDB).
-- **IAM database user created:**
-  `gcloud sql users create <EMAIL> --instance=<INST> --type=CLOUD_IAM_USER`
-  (Cloud SQL) or
-  `gcloud alloydb users create <EMAIL> --cluster=<CLUSTER> --region=<REGION> --type=IAM_BASED`
-  (AlloyDB).
-- **PostgreSQL privileges granted** inside the database
-  (`GRANT USAGE ON SCHEMA ...`, `GRANT SELECT ...`, etc.).
-
 ---
 
 ## CLI Reference
 
-| Command                                                                | Description                                                                                                                  |
-| :--------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
-| `gcpg config add <name> --connection-uri=<uri> [...]`                  | Add a Cloud SQL or AlloyDB PostgreSQL target (`--db-name`, `--credentials-path`, `--pg-options`) to `~/.config/gcpg/config.yaml`                    |
-| `gcpg config update <name> [...]`                                      | Update an existing target in `config.yaml` (preserves YAML comments/formatting)                                                                     |
-| `gcpg config remove <name>`                                            | Remove a target from `config.yaml`                                                                                                                  |
-| `gcpg config list [--json]`                                            | List configured targets                                                                                                                             |
-| `gcpg status [target] [--json]`                                        | Run all 5 preflight checks (`credentials`, `database`, `relay`, `firewalls`, `iam`) with copy-pasteable fix commands                                |
-| `gcpg connect <target> [--db-name=<db>] [--pg-options=...] [-- <cmd>]` | Start an ephemeral local proxy and launch `psql` (or `<cmd>`) with isolated `PG*` env vars and injected `pg_options`                                |
+| Command                                                                | Description                                                                                                                                          |
+| :--------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gcpg config add <name> --connection-uri=<uri> [...]`                  | Add a Cloud SQL or AlloyDB PostgreSQL target (`--db-name`, `--credentials-path`, `--pg-options`) to `~/.config/gcpg/config.yaml`                     |
+| `gcpg config update <name> [...]`                                      | Update an existing target in `config.yaml` (preserves YAML comments/formatting)                                                                      |
+| `gcpg config remove <name> [--if-exists]`                              | Remove a target from `config.yaml` (`--if-exists` succeeds as a no-op if absent)                                                                     |
+| `gcpg config list [--json]`                                            | List configured targets                                                                                                                              |
+| `gcpg status [target] [--json]`                                        | Run all 5 preflight checks (`credentials`, `database`, `relay`, `firewalls`, `iam`) with copy-pasteable fix commands                                 |
+| `gcpg connect <target> [--db-name=<db>] [--pg-options=...] [-- <cmd>]` | Start an ephemeral local proxy and launch `psql` (or `<cmd>`) with isolated `PG*` env vars and injected `pg_options`                                 |
 | `gcpg proxy <target> [--port=<port>] [--db-name=<db>] [--pg-options]`  | Run a persistent local `127.0.0.1` proxy on a deterministic per-target port (20000-31999) for GUI clients (enforces IAM user & `pg_options` locally) |
-| `gcpg relay create <target> [--subnet=<s>] [--image=<ref@sha256:...>]` | Idempotently provision/reconcile the Cloud Run relay, zero-role SA, and scoped dual-stack VPC egress firewalls               |
-| `gcpg relay list [--project=<p>] [--json]`                             | List `managed-by=gcpg` relays                                                                                                |
-| `gcpg relay status <target> [--json]`                                  | Inspect relay image pin, `customAudiences`, `GCPG_ALLOWED_TARGETS`, firewalls, and shadowing rules                           |
-| `gcpg relay destroy <target> [--force]`                                | Safely destroy a relay (always confirms unless `--force`, warns if shared) and prune/delete VPC firewalls while retaining SA                         |
+| `gcpg relay create <target> [--subnet=<s>] [--image=<ref@sha256:...>]` | Idempotently provision/reconcile the Cloud Run relay, zero-role SA, and scoped dual-stack VPC egress firewalls                                       |
+| `gcpg relay list [--project=<p>] [--json]`                             | List `managed-by=gcpg` relays                                                                                                                        |
+| `gcpg relay status <target> [--json]`                                  | Inspect relay image pin, `customAudiences`, `GCPG_ALLOWED_TARGETS`, firewalls, and shadowing rules                                                   |
+| `gcpg relay destroy <target> [--force]`                                | Idempotently destroy a relay (confirms unless `--force`, warns if shared) and prune/delete VPC firewalls while retaining SA                          |
 
 > **Note on `pg_options` (e.g. `default_transaction_read_only=on`):** `pg_options`
 > accepts space-separated PostgreSQL GUC `key=value` pairs (without `-c` flags)
