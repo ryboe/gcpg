@@ -12,8 +12,8 @@ const (
 	MaxComputeNameLen  = 63
 
 	ServiceNamePrefix     = "gcpg-relay-"
-	AllowIPv4RulePrefix   = "gcpg-allow-db-egress-"
-	DenyIPv4RulePrefix    = "gcpg-deny-all-egress-"
+	AllowIPv4RulePrefix   = "gcpg-allow-db-egress-v4-"
+	DenyIPv4RulePrefix    = "gcpg-deny-all-egress-v4-"
 	AllowIPv6RulePrefix   = "gcpg-allow-db-egress-v6-"
 	DenyIPv6RulePrefix    = "gcpg-deny-all-egress-v6-"
 	ManagedByLabelKey     = "managed-by"
@@ -166,6 +166,31 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// ParseSubnetworkFromSelfLink extracts the subnetwork name from a full or
+// relative Compute subnetwork self-link ("projects/<id-or-number>/regions/<r>/subnetworks/<name>")
+// and verifies both project and region ownership.
+func ParseSubnetworkFromSelfLink(selfLink, expectedProjectID, expectedProjectNumber, expectedRegion string) (string, error) {
+	norm := NormalizeComputeResourcePath(selfLink)
+	parts := strings.Split(norm, "/")
+	if len(parts) != 6 || parts[0] != "projects" || parts[2] != "regions" || parts[4] != "subnetworks" || parts[5] == "" {
+		return "", fmt.Errorf("unexpected subnetwork self-link format %q", selfLink)
+	}
+	linkProj, linkRegion, subName := parts[1], parts[3], parts[5]
+	if linkProj != expectedProjectID && (expectedProjectNumber == "" || linkProj != expectedProjectNumber) {
+		if expectedProjectNumber == "" && isAllDigits(linkProj) {
+			return "", fmt.Errorf(
+				"subnetwork %q references numeric project %q, which could not be verified against project %q because project number lookup failed",
+				subName, linkProj, expectedProjectID,
+			)
+		}
+		return "", fmt.Errorf("subnetwork %q belongs to project %q, not %q", subName, linkProj, expectedProjectID)
+	}
+	if expectedRegion != "" && linkRegion != expectedRegion {
+		return "", fmt.Errorf("subnetwork %q is in region %q, not %q", subName, linkRegion, expectedRegion)
+	}
+	return subName, nil
 }
 
 // ExtractSubnetworkName extracts the subnet name from a Compute subnetwork self-link.

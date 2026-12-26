@@ -13,6 +13,7 @@ import (
 
 	"github.com/ryboe/gcpg/internal/gcp"
 	"github.com/ryboe/gcpg/internal/relayserver"
+	"github.com/ryboe/gcpg/internal/shellquote"
 	"github.com/ryboe/gcpg/internal/uri"
 )
 
@@ -169,6 +170,7 @@ func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTa
 	}
 	wantTarget := NormalizeComputeResourcePath(serviceAttachmentLink)
 	byVPC := make(map[string][]gcp.ForwardingRule)
+	var inactiveRules []string
 	for _, r := range rules {
 		if NormalizeComputeResourcePath(r.Target) != wantTarget {
 			continue
@@ -177,9 +179,17 @@ func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTa
 		if err != nil {
 			continue
 		}
+		if !isActivePSCForwardingRule(r) {
+			inactiveRules = append(inactiveRules, fmt.Sprintf("%s (%s)", shellquote.Sanitize(r.Name), shellquote.Sanitize(r.PSCConnectionStatus)))
+			continue
+		}
 		byVPC[vpc] = append(byVPC[vpc], r)
 	}
 	if len(byVPC) == 0 {
+		if len(inactiveRules) > 0 {
+			return DiscoveredTarget{}, fmt.Errorf("no ACCEPTED consumer PSC forwarding rule found in %s/%s targeting %s (found inactive rules: %s)",
+				out.Target.Project, out.Target.Region, wantTarget, strings.Join(dedupSorted(inactiveRules), ", "))
+		}
 		return DiscoveredTarget{}, fmt.Errorf("no consumer PSC forwarding rule found in %s/%s targeting %s",
 			out.Target.Project, out.Target.Region, wantTarget)
 	}
@@ -191,8 +201,8 @@ func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTa
 	matchedRules := byVPC[chosenVPC]
 	ips := make([]string, 0, len(matchedRules))
 	for _, r := range matchedRules {
-		if r.IPAddress != "" {
-			ips = append(ips, canonicalIP(r.IPAddress))
+		if addr, ok := parseEndpointIP(r.IPAddress); ok {
+			ips = append(ips, addr.String())
 		}
 	}
 	ips = dedupSorted(ips)
@@ -220,7 +230,7 @@ func choosePSCConsumerVPC(ctx context.Context, client *gcp.Client, project, regi
 	var withRelay []string
 	for _, vpc := range vpcs {
 		svc, err := client.GetCloudRunService(ctx, project, region, ServiceName(vpc))
-		if err == nil && svc.Labels[ManagedByLabelKey] == ManagedByLabelValue {
+		if err == nil && IsManagedRelayService(svc) {
 			withRelay = append(withRelay, vpc)
 		}
 	}
@@ -274,9 +284,17 @@ func discoverVPCEndpointsWithSQLCache(
 	return acc.finish(), nil
 }
 
+func isActivePSCForwardingRule(r gcp.ForwardingRule) bool {
+	status := strings.TrimSpace(r.PSCConnectionStatus)
+	return status == "" || strings.EqualFold(status, "ACCEPTED")
+}
+
 func indexForwardingRulesForVPC(rules []gcp.ForwardingRule, project, projNum, vpc string) map[string][]gcp.ForwardingRule {
 	out := make(map[string][]gcp.ForwardingRule)
 	for _, r := range rules {
+		if !isActivePSCForwardingRule(r) {
+			continue
+		}
 		rVPC, err := ParseVPCFromSelfLink(r.Network, project, projNum)
 		if err != nil || rVPC != vpc {
 			continue
@@ -393,8 +411,8 @@ func (a *endpointAccumulator) addPSCInstance(serviceAttachmentLink string, rules
 }
 
 func (a *endpointAccumulator) addIP(rawIP string, port int) {
-	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil || !addr.IsValid() || addr.Is4In6() {
+	addr, ok := parseEndpointIP(rawIP)
+	if !ok {
 		return
 	}
 	a.targets = append(a.targets, net.JoinHostPort(addr.String(), strconv.Itoa(port)))
@@ -487,8 +505,29 @@ func canonicalizeDNSList(in []string) []string {
 	return dedupSorted(out)
 }
 
+// parseEndpointIP parses a raw database or PSC forwarding-rule IP address,
+// accepting both bare IP addresses and CIDR-formatted ranges (such as Compute
+// Engine v1 IPv6 PSC forwarding rules returning "<ipv6>/96"). IPv4-mapped IPv6
+// addresses are rejected.
+func parseEndpointIP(raw string) (netip.Addr, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil && addr.IsValid() && !addr.Is4In6() {
+		return addr, true
+	}
+	if prefix, err := netip.ParsePrefix(trimmed); err == nil && prefix.IsValid() {
+		addr := prefix.Addr()
+		if addr.IsValid() && !addr.Is4In6() {
+			return addr, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
 func canonicalIP(raw string) string {
-	if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && addr.IsValid() {
+	if addr, ok := parseEndpointIP(raw); ok {
 		return addr.String()
 	}
 	return strings.TrimSpace(raw)
@@ -496,7 +535,7 @@ func canonicalIP(raw string) string {
 
 func anyIPv6(ips []string) bool {
 	for _, ip := range ips {
-		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() && !addr.Is4In6() {
+		if addr, ok := parseEndpointIP(ip); ok && addr.Is6() {
 			return true
 		}
 	}
@@ -542,9 +581,11 @@ func (d DiscoveredTarget) RequiredHostCIDRs() ([]string, error) {
 	}
 	out := make([]string, 0, len(d.PrivateIPs))
 	for _, ip := range d.PrivateIPs {
-		if addr, err := netip.ParseAddr(ip); err == nil {
-			out = append(out, hostCIDR(addr))
+		addr, ok := parseEndpointIP(ip)
+		if !ok {
+			return nil, fmt.Errorf("invalid discovered database endpoint IP %q", ip)
 		}
+		out = append(out, hostCIDR(addr))
 	}
 	return dedupSorted(out), nil
 }

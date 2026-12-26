@@ -58,7 +58,7 @@ func (c *connectCmd) Run(rc *runContext) error {
 	defer session.Close()
 
 	env := buildSanitizedPGEnv(baseEnv, session.Proxy.Port(), session.Principal.PGUser, dbName)
-	exitCode, err := runChildClient(rc.ctx, resolvedBinPath, clientArgs, env, rc.app.Stdin, rc.app.Stdout, rc.app.Stderr)
+	exitCode, err := runChildClient(rc.ctx, resolvedBinPath, clientArgs, env, rc.app.Stdin, rc.app.Stdout, rc.app.Stderr, rc.app.IsTTY())
 	if err != nil {
 		return err
 	}
@@ -103,10 +103,10 @@ func (c *proxyCmd) Run(rc *runContext) error {
 	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "target:    "), formatProxyTarget(rt))
 	_, _ = fmt.Fprintf(w, "  %s 127.0.0.1\n", rc.app.formatDim(w, "host:      "))
 	_, _ = fmt.Fprintf(w, "  %s %d\n", rc.app.formatDim(w, "port:      "), session.Proxy.Port())
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "user:      "), session.Principal.PGUser)
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "dbname:    "), dbName)
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "user:      "), shellquote.Sanitize(session.Principal.PGUser))
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "dbname:    "), shellquote.Sanitize(dbName))
 	if rawPGOpts != "" {
-		_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "pg_options:"), rawPGOpts)
+		_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "pg_options:"), shellquote.Sanitize(rawPGOpts))
 	}
 	_, _ = fmt.Fprintf(w, "  %s disable (end-to-end mTLS handled upstream by gcpg)\n", rc.app.formatDim(w, "sslmode:   "))
 
@@ -217,7 +217,7 @@ func openTunnelSession(rc *runContext, rt config.ResolvedTarget, listenPort int,
 		return nil, err
 	}
 	if pRes.info.UsernameWarning != "" {
-		_, _ = fmt.Fprintln(rc.app.Stderr, rc.app.formatWarning(rc.app.Stderr, "Warning: "+pRes.info.UsernameWarning))
+		_, _ = fmt.Fprintln(rc.app.Stderr, rc.app.formatWarning(rc.app.Stderr, "Warning: "+shellquote.Sanitize(pRes.info.UsernameWarning)))
 	}
 
 	// Phase 1b: Discover and verify the Cloud Run relay for (VPC, region).
@@ -236,7 +236,7 @@ func openTunnelSession(rc *runContext, rt config.ResolvedTarget, listenPort int,
 		ExpectedUser:   pRes.info.PGUser,
 		StartupOptions: startupOpts,
 		OnError: func(e error) {
-			_, _ = fmt.Fprintf(rc.app.Stderr, "%s %v\n", rc.app.formatError(rc.app.Stderr, "gcpg tunnel error:"), e)
+			_, _ = fmt.Fprintf(rc.app.Stderr, "%s %s\n", rc.app.formatError(rc.app.Stderr, "gcpg tunnel error:"), shellquote.Sanitize(e.Error()))
 		},
 	})
 	if err != nil {
@@ -291,9 +291,13 @@ func resolveAndVerifyRelay(ctx context.Context, client *gcp.Client, creds *auth.
 		return gcp.CloudRunService{}, fmt.Errorf("refusing to connect through relay %q because invokerIamDisabled is true; reconcile with:\n  %s",
 			serviceID, gcp.RelayCreateCommand(targetCLIArg(rt)))
 	}
+	if trafficIssue := relay.AuditServiceTraffic(svc); trafficIssue != "" {
+		return gcp.CloudRunService{}, fmt.Errorf("refusing to connect through relay %q because %s; reconcile with:\n  %s",
+			serviceID, trafficIssue, gcp.RelayCreateCommand(targetCLIArg(rt)))
+	}
 	if missing := findMissingTargetEndpoints(relay.ParseServiceAllowedTargets(&svc), dt); len(missing) > 0 {
 		return gcp.CloudRunService{}, fmt.Errorf("relay %q GCPG_ALLOWED_TARGETS is missing %s; reconcile with:\n  %s",
-			serviceID, strings.Join(missing, ", "), gcp.RelayCreateCommand(targetCLIArg(rt)))
+			serviceID, sanitizeJoin(missing, ", "), gcp.RelayCreateCommand(targetCLIArg(rt)))
 	}
 	// Verify OIDC id_token upfront so missing customAudiences fails fast with remediation.
 	if _, err := creds.RelayIDToken(ctx, svc.URI, svc.CustomAudiences); err != nil {
@@ -374,7 +378,7 @@ func buildSanitizedPGEnv(baseEnv []string, port int, pgUser, dbName string) []st
 	return out
 }
 
-func runChildClient(ctx context.Context, bin string, args, env []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+func runChildClient(ctx context.Context, bin string, args, env []string, stdin io.Reader, stdout, stderr io.Writer, isTTY bool) (int, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = env
 	cmd.Stdin = stdin
@@ -398,11 +402,14 @@ func runChildClient(ctx context.Context, bin string, args, env []string, stdin i
 			case <-stopForward:
 				return
 			case sig := <-sigCh:
-				if sig == syscall.SIGTERM && cmd.Process != nil {
-					_ = cmd.Process.Signal(syscall.SIGTERM)
+				if cmd.Process == nil {
+					continue
 				}
-				// SIGINT is intentionally discarded in gcpg; the terminal process
-				// group delivers SIGINT directly to psql.
+				if sig == syscall.SIGTERM || (sig == syscall.SIGINT && !isTTY) {
+					_ = cmd.Process.Signal(sig)
+				}
+				// When stdin is an interactive TTY, the terminal foreground
+				// process group delivers SIGINT directly to the child (e.g. psql).
 			}
 		}
 	}()

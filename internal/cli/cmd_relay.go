@@ -51,7 +51,7 @@ func (c *relayCreateCmd) Run(rc *runContext) error {
 	}
 
 	if res.ImageNotice != "" {
-		_, _ = fmt.Fprintln(rc.app.Stderr, res.ImageNotice)
+		_, _ = fmt.Fprintln(rc.app.Stderr, shellquote.Sanitize(res.ImageNotice))
 	}
 	action := "Verified (no drift)"
 	if res.CreatedService {
@@ -60,12 +60,13 @@ func (c *relayCreateCmd) Run(rc *runContext) error {
 		action = "Updated"
 	}
 	w := rc.app.Stdout
-	_, _ = fmt.Fprintln(w, rc.app.formatBold(w, fmt.Sprintf("%s Cloud Run relay %s (%s/%s)", action, res.ServiceID, dt.Target.Project, res.Region)))
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "uri:            "), res.Service.URI)
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "vpc:            "), res.VPC)
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "subnet:         "), res.SubnetName)
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "service_account:"), relay.ServiceAccountEmail(dt.Target.Project))
-	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "allowed_targets:"), strings.Join(res.Endpoints.AllowedTargets, ", "))
+	_, _ = fmt.Fprintln(w, rc.app.formatBold(w, fmt.Sprintf("%s Cloud Run relay %s (%s/%s)",
+		action, shellquote.Sanitize(res.ServiceID), shellquote.Sanitize(dt.Target.Project), shellquote.Sanitize(res.Region))))
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "uri:            "), shellquote.Sanitize(res.Service.URI))
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "vpc:            "), shellquote.Sanitize(res.VPC))
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "subnet:         "), shellquote.Sanitize(res.SubnetName))
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "service_account:"), shellquote.Sanitize(relay.ServiceAccountEmail(dt.Target.Project)))
+	_, _ = fmt.Fprintf(w, "  %s %s\n", rc.app.formatDim(w, "allowed_targets:"), sanitizeJoin(res.Endpoints.AllowedTargets, ", "))
 	if res.CreatedService {
 		printRelayCreateNextSteps(rc.app, w, dt.Target.Project, res.Region, res.ServiceID)
 	}
@@ -224,7 +225,15 @@ func outputRelayList(app *App, items []relayListItemJSON, asJSON bool) error {
 	rows := make([][]string, 0, len(items))
 	for _, it := range items {
 		rows = append(rows, []string{
-			it.Project, it.VPC, it.Region, it.Service, it.URI, it.Image, it.Status, it.Subnet, it.ServiceAccount,
+			shellquote.Sanitize(it.Project),
+			shellquote.Sanitize(it.VPC),
+			shellquote.Sanitize(it.Region),
+			shellquote.Sanitize(it.Service),
+			shellquote.Sanitize(it.URI),
+			shellquote.Sanitize(it.Image),
+			shellquote.Sanitize(it.Status),
+			shellquote.Sanitize(it.Subnet),
+			shellquote.Sanitize(it.ServiceAccount),
 		})
 	}
 	return writeTable(app.Stdout, relayListHeaders(), rows)
@@ -259,6 +268,8 @@ type relayStatusJSON struct {
 	CustomAudiences   []string                  `json:"custom_audiences"`
 	AllowedTargets    []string                  `json:"allowed_targets"`
 	InvokerIAMEnabled bool                      `json:"invoker_iam_enabled"`
+	TrafficLatest     bool                      `json:"traffic_latest"`
+	TrafficIssue      string                    `json:"traffic_issue,omitzero"`
 	Firewalls         []relayFirewallStatusJSON `json:"firewalls"`
 	ShadowingRules    []string                  `json:"shadowing_rules"`
 }
@@ -288,6 +299,7 @@ func (c *relayStatusCmd) Run(rc *runContext) error {
 		return fmt.Errorf("check effective VPC firewalls on %s: %w", dt.VPC, audit.EffectiveErr)
 	}
 
+	trafficIssue := relay.AuditServiceTraffic(svc)
 	out := relayStatusJSON{
 		Project:           dt.Target.Project,
 		VPC:               dt.VPC,
@@ -302,6 +314,8 @@ func (c *relayStatusCmd) Run(rc *runContext) error {
 		CustomAudiences:   svc.CustomAudiences,
 		AllowedTargets:    relay.ParseServiceAllowedTargets(&svc),
 		InvokerIAMEnabled: !svc.InvokerIAMDisabled,
+		TrafficLatest:     trafficIssue == "",
+		TrafficIssue:      trafficIssue,
 		Firewalls:         toRelayFirewallStatuses(audit.Rules),
 		ShadowingRules:    audit.ShadowingRules,
 	}
@@ -338,6 +352,10 @@ func renderRelayStatusHuman(app *App, out relayStatusJSON, creds *auth.Credentia
 	_, _ = fmt.Fprintf(w, "Service Account:     %s\n", shellquote.Sanitize(out.ServiceAccount))
 	_, _ = fmt.Fprintf(w, "Image:               %s (%s)\n", shellquote.Sanitize(out.Image), imageNote)
 	_, _ = fmt.Fprintf(w, "Invoker IAM Enabled: %s\n", invokerText)
+	if !out.TrafficLatest {
+		trafficLine := fmt.Sprintf("Traffic Routing:     %s (run `gcpg relay create` to fix)", shellquote.Sanitize(out.TrafficIssue))
+		_, _ = fmt.Fprintln(w, app.formatError(w, trafficLine))
+	}
 	_, _ = fmt.Fprintf(w, "Custom Audiences:    %s\n", sanitizeJoin(out.CustomAudiences, ", "))
 
 	_, extra := relay.AuditCustomAudiences(out.CustomAudiences, creds)
@@ -487,19 +505,22 @@ func relayDeleteStatePhrase(serviceID string, deletedService bool) string {
 }
 
 func printRelayDestroySummary(app *App, w io.Writer, dt relay.DiscoveredTarget, serviceID string, deletedService bool, remainingRegions []string) {
+	safeSvc := shellquote.Sanitize(serviceID)
+	safeVPC := shellquote.Sanitize(dt.VPC)
+	safeRegions := sanitizeJoin(remainingRegions, ", ")
 	var msg string
 	switch {
 	case deletedService && len(remainingRegions) > 0:
 		msg = fmt.Sprintf("Destroyed Cloud Run relay %s and pruned VPC %s egress firewalls (kept endpoints for regions: %s)",
-			serviceID, dt.VPC, strings.Join(remainingRegions, ", "))
+			safeSvc, safeVPC, safeRegions)
 	case deletedService:
-		msg = fmt.Sprintf("Destroyed Cloud Run relay %s and deleted VPC %s egress firewalls", serviceID, dt.VPC)
+		msg = fmt.Sprintf("Destroyed Cloud Run relay %s and deleted VPC %s egress firewalls", safeSvc, safeVPC)
 	case len(remainingRegions) > 0:
 		msg = fmt.Sprintf("Relay %s (%s/%s) was already absent; pruned VPC %s egress firewalls (kept endpoints for regions: %s)",
-			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, strings.Join(remainingRegions, ", "))
+			safeSvc, dt.Target.Project, dt.Target.Region, safeVPC, safeRegions)
 	default:
 		msg = fmt.Sprintf("Relay %s (%s/%s) was already absent; deleted VPC %s egress firewalls",
-			serviceID, dt.Target.Project, dt.Target.Region, dt.VPC)
+			safeSvc, dt.Target.Project, dt.Target.Region, safeVPC)
 	}
 	_, _ = fmt.Fprintln(w, app.formatBold(w, msg))
 	retained := fmt.Sprintf("Retained shared zero-role service account %s to avoid GCP 30-day soft-delete collisions.",
@@ -592,20 +613,24 @@ func (c *relayDestroyCmd) reconcileAbsentRelayWithRemainingRegions(rc *runContex
 }
 
 func confirmOrphanedFirewallCleanup(rc *runContext, dt relay.DiscoveredTarget, serviceID string, orphaned []string) (bool, error) {
+	safeSvc := shellquote.Sanitize(serviceID)
+	safeVPC := shellquote.Sanitize(dt.VPC)
 	_, _ = fmt.Fprintf(rc.app.Stderr, "Cloud Run relay %s (%s/%s) is already absent, but %d orphaned VPC %s egress firewall rule(s) remain (%s).\n",
-		serviceID, dt.Target.Project, dt.Target.Region, len(orphaned), dt.VPC, sanitizeJoin(orphaned, ", "))
+		safeSvc, dt.Target.Project, dt.Target.Region, len(orphaned), safeVPC, sanitizeJoin(orphaned, ", "))
 	return confirmMutationPrompt(rc,
-		fmt.Errorf("refusing to delete orphaned VPC %s egress firewalls on non-interactive stdin (pass --force to proceed)", dt.VPC),
-		fmt.Sprintf("Delete orphaned VPC %s egress firewalls?", dt.VPC),
+		fmt.Errorf("refusing to delete orphaned VPC %s egress firewalls on non-interactive stdin (pass --force to proceed)", safeVPC),
+		fmt.Sprintf("Delete orphaned VPC %s egress firewalls?", safeVPC),
 	)
 }
 
 func confirmRemainingFirewallReconcile(rc *runContext, dt relay.DiscoveredTarget, serviceID string, remainingRegions []string) (bool, error) {
+	safeSvc := shellquote.Sanitize(serviceID)
+	safeVPC := shellquote.Sanitize(dt.VPC)
 	_, _ = fmt.Fprintf(rc.app.Stderr, "Cloud Run relay %s (%s/%s) is already absent, but VPC %s egress firewalls still need reconciliation for remaining regions (%s).\n",
-		serviceID, dt.Target.Project, dt.Target.Region, dt.VPC, strings.Join(remainingRegions, ", "))
+		safeSvc, dt.Target.Project, dt.Target.Region, safeVPC, sanitizeJoin(remainingRegions, ", "))
 	return confirmMutationPrompt(rc,
-		fmt.Errorf("refusing to reconcile VPC %s egress firewalls on non-interactive stdin (pass --force to proceed)", dt.VPC),
-		fmt.Sprintf("Reconcile VPC %s egress firewalls?", dt.VPC),
+		fmt.Errorf("refusing to reconcile VPC %s egress firewalls on non-interactive stdin (pass --force to proceed)", safeVPC),
+		fmt.Sprintf("Reconcile VPC %s egress firewalls?", safeVPC),
 	)
 }
 
@@ -631,17 +656,19 @@ func confirmRelayDestruction(rc *runContext, tc targetContext, svc gcp.CloudRunS
 }
 
 func printRelayDestroyNotice(app *App, w io.Writer, dt relay.DiscoveredTarget, serviceID string, warnings []string) {
+	safeSvc := shellquote.Sanitize(serviceID)
+	safeVPC := shellquote.Sanitize(dt.VPC)
 	_, _ = fmt.Fprintf(w, "About to destroy Cloud Run relay %s (%s/%s) on VPC %s.\n",
-		serviceID, dt.Target.Project, dt.Target.Region, dt.VPC)
-	impact := fmt.Sprintf("Warning: active gcpg sessions will be disconnected and per-service IAM bindings (e.g. roles/run.invoker, roles/run.viewer) on %s will be permanently deleted.", serviceID)
+		safeSvc, dt.Target.Project, dt.Target.Region, safeVPC)
+	impact := fmt.Sprintf("Warning: active gcpg sessions will be disconnected and per-service IAM bindings (e.g. roles/run.invoker, roles/run.viewer) on %s will be permanently deleted.", safeSvc)
 	_, _ = fmt.Fprintln(w, app.formatWarning(w, impact))
 	if len(warnings) == 0 {
 		return
 	}
-	sharedHdr := fmt.Sprintf("Warning: relay %s (%s/%s) may be shared by other targets:", serviceID, dt.Target.Project, dt.Target.Region)
+	sharedHdr := fmt.Sprintf("Warning: relay %s (%s/%s) may be shared by other targets:", safeSvc, dt.Target.Project, dt.Target.Region)
 	_, _ = fmt.Fprintln(w, app.formatWarning(w, sharedHdr))
 	for _, warn := range warnings {
-		_, _ = fmt.Fprintln(w, app.formatWarning(w, "  - "+warn))
+		_, _ = fmt.Fprintln(w, app.formatWarning(w, "  - "+shellquote.Sanitize(warn)))
 	}
 }
 
@@ -697,18 +724,20 @@ func collectSharedRelayWarnings(rc *runContext, tc targetContext, svc gcp.CloudR
 	ownEndpoints := dt.TargetEndpoints()
 	for _, ep := range relay.ParseServiceAllowedTargets(&svc) {
 		if !slices.Contains(ownEndpoints, ep) {
-			warnings = append(warnings, fmt.Sprintf("live relay GCPG_ALLOWED_TARGETS includes another endpoint %s", ep))
+			warnings = append(warnings, fmt.Sprintf("live relay GCPG_ALLOWED_TARGETS includes another endpoint %s", shellquote.Sanitize(ep)))
 		}
 	}
 
 	// 3. Re-discover live sibling DBs in (project, VPC, region).
 	liveSet, discErr := relay.DiscoverVPCEndpoints(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.VPC, dt.Target.Region, dt.Target.Type)
 	if discErr != nil {
-		warnings = append(warnings, fmt.Sprintf("unable to enumerate all live sibling DBs in %s/%s: %v", dt.VPC, dt.Target.Region, discErr))
+		warnings = append(warnings, fmt.Sprintf("unable to enumerate all live sibling DBs in %s/%s: %s",
+			shellquote.Sanitize(dt.VPC), dt.Target.Region, shellquote.Sanitize(discErr.Error())))
 	} else {
 		for _, name := range liveSet.InstanceNames {
 			if name != targetCanon {
-				warnings = append(warnings, fmt.Sprintf("live database %s shares VPC %q in %s", name, dt.VPC, dt.Target.Region))
+				warnings = append(warnings, fmt.Sprintf("live database %s shares VPC %q in %s",
+					shellquote.Sanitize(name), shellquote.Sanitize(dt.VPC), dt.Target.Region))
 			}
 		}
 	}

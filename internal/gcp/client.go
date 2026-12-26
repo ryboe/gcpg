@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,7 +112,17 @@ type APIError struct {
 	StatusCode int
 	Status     string
 	Reason     string
+	Reasons    []string
+	Violations []string
 	Message    string
+}
+
+// HasReason reports whether any parsed error detail or legacy error entry matches want.
+func (e *APIError) HasReason(want string) bool {
+	if e == nil || want == "" {
+		return false
+	}
+	return e.Reason == want || slices.Contains(e.Reasons, want)
 }
 
 func (e *APIError) Error() string {
@@ -146,13 +157,26 @@ func IsServiceDisabled(err error) bool {
 	if apiErr.StatusCode != http.StatusForbidden {
 		return false
 	}
-	switch apiErr.Reason {
-	case "SERVICE_DISABLED", "accessNotConfigured":
+	if apiErr.HasReason("SERVICE_DISABLED") || apiErr.HasReason("accessNotConfigured") {
 		return true
 	}
 	lower := strings.ToLower(apiErr.Message)
 	return strings.Contains(lower, "has not been used in project") ||
 		strings.Contains(lower, "it is disabled")
+}
+
+// IsUserProjectDenied reports whether err indicates the caller lacks
+// serviceusage.services.use on the quota/billing project (X-Goog-User-Project).
+func IsUserProjectDenied(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		return false
+	}
+	if apiErr.HasReason("USER_PROJECT_DENIED") {
+		return true
+	}
+	return strings.Contains(apiErr.Message, "USER_PROJECT_DENIED") ||
+		strings.Contains(strings.ToLower(apiErr.Message), "serviceusage.services.use")
 }
 
 // IsPermissionDenied reports whether err is an IAM 403 error (excluding SERVICE_DISABLED).
@@ -168,7 +192,23 @@ func IsPermissionDenied(err error) bool {
 // an organization resource-location policy (constraints/gcp.resourceLocations).
 func IsLocationPolicyViolated(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Reason == "LOCATION_POLICY_VIOLATED"
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusPreconditionFailed:
+	default:
+		return false
+	}
+	if apiErr.HasReason("LOCATION_POLICY_VIOLATED") {
+		return true
+	}
+	for _, v := range apiErr.Violations {
+		if strings.Contains(v, "constraints/gcp.resourceLocations") {
+			return true
+		}
+	}
+	return strings.Contains(apiErr.Message, "constraints/gcp.resourceLocations")
 }
 
 type gcpErrorEnvelope struct {
@@ -180,8 +220,12 @@ type gcpErrorEnvelope struct {
 			Reason string `json:"reason"`
 		} `json:"errors"`
 		Details []struct {
-			Reason   string            `json:"reason"`
-			Metadata map[string]string `json:"metadata"`
+			Reason     string            `json:"reason"`
+			Metadata   map[string]string `json:"metadata"`
+			Violations []struct {
+				Type        string `json:"type"`
+				Description string `json:"description"`
+			} `json:"violations"`
 		} `json:"details"`
 	} `json:"error"`
 }
@@ -243,15 +287,7 @@ func parseAPIError(statusCode int, body []byte) *APIError {
 	if err := json.Unmarshal(body, &env); err == nil && (env.Error.Message != "" || env.Error.Status != "") {
 		apiErr.Status = env.Error.Status
 		apiErr.Message = env.Error.Message
-		for _, d := range env.Error.Details {
-			if d.Reason != "" {
-				apiErr.Reason = d.Reason
-				break
-			}
-		}
-		if apiErr.Reason == "" && len(env.Error.Errors) > 0 {
-			apiErr.Reason = env.Error.Errors[0].Reason
-		}
+		collectEnvelopeReasonsAndViolations(apiErr, &env)
 		return apiErr
 	}
 	apiErr.Message = strings.TrimSpace(string(body))
@@ -259,6 +295,35 @@ func parseAPIError(statusCode int, body []byte) *APIError {
 		apiErr.Message = apiErr.Message[:300]
 	}
 	return apiErr
+}
+
+func collectEnvelopeReasonsAndViolations(apiErr *APIError, env *gcpErrorEnvelope) {
+	for _, d := range env.Error.Details {
+		if d.Reason != "" {
+			if apiErr.Reason == "" {
+				apiErr.Reason = d.Reason
+			}
+			apiErr.Reasons = append(apiErr.Reasons, d.Reason)
+		}
+		for _, v := range d.Violations {
+			if v.Type != "" {
+				apiErr.Violations = append(apiErr.Violations, v.Type)
+			}
+		}
+		for _, mv := range d.Metadata {
+			if strings.Contains(mv, "constraints/") {
+				apiErr.Violations = append(apiErr.Violations, mv)
+			}
+		}
+	}
+	for _, e := range env.Error.Errors {
+		if e.Reason != "" {
+			if apiErr.Reason == "" {
+				apiErr.Reason = e.Reason
+			}
+			apiErr.Reasons = append(apiErr.Reasons, e.Reason)
+		}
+	}
 }
 
 func sanitizeURLForError(raw string) string {

@@ -27,6 +27,9 @@ func SelectSubnet(subnets []gcp.Subnetwork, project, projectNumber, vpc, explici
 // ValidateSubnetEligibility checks whether a single subnet meets all Direct VPC
 // Egress requirements and returns a descriptive reason if ineligible.
 func ValidateSubnetEligibility(sn gcp.Subnetwork, requiresInternalIPv6 bool) error {
+	if !isEligibleSubnetPurpose(sn.Purpose) {
+		return fmt.Errorf("subnet %q has purpose %q (Direct VPC Egress requires a regular PRIVATE/PRIVATE_RFC_1918 subnet)", sn.Name, sn.Purpose)
+	}
 	if strings.EqualFold(sn.StackType, "IPV6_ONLY") {
 		return fmt.Errorf("subnet %q has stackType IPV6_ONLY (Direct VPC Egress requires an IPv4 /26+ range)", sn.Name)
 	}
@@ -47,6 +50,15 @@ func ValidateSubnetEligibility(sn gcp.Subnetwork, requiresInternalIPv6 bool) err
 		}
 	}
 	return nil
+}
+
+func isEligibleSubnetPurpose(purpose string) bool {
+	switch strings.ToUpper(strings.TrimSpace(purpose)) {
+	case "", "PRIVATE", "PRIVATE_RFC_1918":
+		return true
+	default:
+		return false
+	}
 }
 
 func filterVPCSubnets(subnets []gcp.Subnetwork, project, projectNumber, vpc string) []gcp.Subnetwork {

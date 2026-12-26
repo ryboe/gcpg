@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ryboe/gcpg/internal/gcp"
+	"github.com/ryboe/gcpg/internal/shellquote"
 )
 
 // FirewallRuleAudit describes the health of a single gcpg-managed VPC egress rule.
@@ -16,6 +17,7 @@ type FirewallRuleAudit struct {
 	Status string // OK, ABSENT, MISSING, DISABLED, MISCONFIGURED, ERROR
 	Detail string
 	Issues []string
+	Err    error
 }
 
 // FirewallAuditResult summarizes the complete egress firewall audit for a target.
@@ -35,6 +37,32 @@ func (r FirewallAuditResult) HasRuleIssues() bool {
 		}
 	}
 	return false
+}
+
+// HasConfigRuleIssues reports whether any managed firewall rule is missing,
+// disabled, or misconfigured (excluding API fetch errors).
+func (r FirewallAuditResult) HasConfigRuleIssues() bool {
+	for _, rule := range r.Rules {
+		if len(rule.Issues) > 0 && rule.Err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// APIErrors returns all non-nil GCP API errors encountered while inspecting
+// firewall rules and effective firewall policies.
+func (r FirewallAuditResult) APIErrors() []error {
+	var errs []error
+	for _, rule := range r.Rules {
+		if rule.Err != nil {
+			errs = append(errs, rule.Err)
+		}
+	}
+	if r.EffectiveErr != nil {
+		errs = append(errs, r.EffectiveErr)
+	}
+	return errs
 }
 
 // AuditFirewalls fetches and strictly validates all 4 gcpg-managed VPC egress
@@ -64,14 +92,46 @@ func AuditFirewalls(ctx context.Context, client *gcp.Client, dt DiscoveredTarget
 	eff, effErr := client.GetEffectiveFirewalls(ctx, dt.Target.Project, dt.VPC)
 	if effErr != nil {
 		res.EffectiveErr = effErr
-		res.Issues = append(res.Issues, fmt.Sprintf("check effective VPC firewalls on %s: %v", dt.VPC, effErr))
+		res.Issues = append(res.Issues, fmt.Sprintf("check effective VPC firewalls on %s: %v", shellquote.Sanitize(dt.VPC), effErr))
 		return res
 	}
-	if shadows := FindShadowingRules(eff, dt.VPC); len(shadows) > 0 {
+	regEff, regErr := client.GetRegionalEffectiveFirewalls(ctx, dt.Target.Project, dt.Target.Region, dt.VPC)
+	if regErr != nil {
+		res.EffectiveErr = regErr
+		res.Issues = append(res.Issues, fmt.Sprintf("check regional effective firewall policies on %s (%s): %v",
+			shellquote.Sanitize(dt.VPC), shellquote.Sanitize(dt.Target.Region), regErr))
+		return res
+	}
+
+	enforcementOrder := resolveNetworkEnforcementOrder(ctx, client, dt.Target.Project, dt.VPC)
+	auditOpts := ShadowAuditOptions{
+		Project:          dt.Target.Project,
+		VPC:              dt.VPC,
+		EnforcementOrder: enforcementOrder,
+	}
+	shadows := append(
+		FindShadowingRules(eff, auditOpts),
+		FindShadowingRules(regEff, auditOpts)...,
+	)
+	if shadows = dedupSorted(shadows); len(shadows) > 0 {
 		res.ShadowingRules = shadows
 		res.Issues = append(res.Issues, "higher-priority egress firewall shadows relay rules: "+strings.Join(shadows, ", "))
 	}
 	return res
+}
+
+func resolveNetworkEnforcementOrder(ctx context.Context, client *gcp.Client, project, vpc string) string {
+	netObj, err := client.GetNetwork(ctx, project, vpc)
+	if err != nil {
+		// Fail closed: unknown enforcement order treats NETWORK/NETWORK_REGIONAL
+		// policies as potentially evaluated before classic VPC rules.
+		return ""
+	}
+	if strings.TrimSpace(netObj.NetworkFirewallPolicyEnforcementOrder) == "" {
+		// In Compute Engine v1, an omitted enforcement order defaults to AFTER_CLASSIC_FIREWALL.
+		return EnforcementOrderAfterClassic
+	}
+	return netObj.NetworkFirewallPolicyEnforcementOrder
 }
 
 func splitCIDRsByFamily(cidrs []string) (v4, v6 []string) {
@@ -137,8 +197,9 @@ func auditFirewallRule(
 		return FirewallRuleAudit{
 			Name:   name,
 			Status: "ERROR",
-			Detail: err.Error(),
+			Detail: shellquote.Sanitize(err.Error()),
 			Issues: []string{fmt.Sprintf("read %s %s: %v", desc, name, err)},
+			Err:    err,
 		}
 	}
 
@@ -158,28 +219,39 @@ func auditFirewallRule(
 	return FirewallRuleAudit{
 		Name:   name,
 		Status: "OK",
-		Detail: fmt.Sprintf("prio=%d dest=%s", fw.Priority, strings.Join(fw.DestinationRanges, ",")),
+		Detail: fmt.Sprintf("prio=%d dest=%s", fw.Priority, sanitizeList(fw.DestinationRanges, ",")),
 	}
 }
 
 func validateCommonFirewallFields(existing gcp.Firewall, project, projNum, vpc, wantDirection string, wantPriority int, wantTags []string) []string {
 	var problems []string
 	if !FirewallNetworkMatches(existing.Network, project, projNum, vpc) {
-		problems = append(problems, fmt.Sprintf("network is %q (expected VPC %q in project %q)", existing.Network, vpc, project))
+		problems = append(problems, fmt.Sprintf("network is %q (expected VPC %q in project %q)", shellquote.Sanitize(existing.Network), vpc, project))
 	}
 	if existing.Disabled {
 		problems = append(problems, "rule is disabled")
 	}
 	if existing.Direction != wantDirection {
-		problems = append(problems, fmt.Sprintf("direction is %q (expected %q)", existing.Direction, wantDirection))
+		problems = append(problems, fmt.Sprintf("direction is %q (expected %q)", shellquote.Sanitize(existing.Direction), wantDirection))
 	}
 	if existing.Priority != wantPriority {
 		problems = append(problems, fmt.Sprintf("priority is %d (expected %d)", existing.Priority, wantPriority))
 	}
+	if len(existing.TargetServiceAccounts) > 0 {
+		problems = append(problems, fmt.Sprintf("targetServiceAccounts [%s] must be empty (expected targetTags %v)", sanitizeList(existing.TargetServiceAccounts, ", "), wantTags))
+	}
 	if !slices.Equal(dedupSorted(existing.TargetTags), dedupSorted(wantTags)) {
-		problems = append(problems, fmt.Sprintf("targetTags %v (expected %v)", existing.TargetTags, wantTags))
+		problems = append(problems, fmt.Sprintf("targetTags [%s] (expected %v)", sanitizeList(existing.TargetTags, ", "), wantTags))
 	}
 	return problems
+}
+
+func sanitizeList(items []string, sep string) string {
+	clean := make([]string, len(items))
+	for i, s := range items {
+		clean[i] = shellquote.Sanitize(s)
+	}
+	return strings.Join(clean, sep)
 }
 
 // ValidateDenyFirewall checks that an existing gcpg deny-all egress firewall
@@ -187,7 +259,7 @@ func validateCommonFirewallFields(existing gcp.Firewall, project, projNum, vpc, 
 func ValidateDenyFirewall(existing, desired gcp.Firewall, project, projNum, vpc string) []string {
 	problems := validateCommonFirewallFields(existing, project, projNum, vpc, desired.Direction, desired.Priority, desired.TargetTags)
 	if !slices.Equal(dedupSorted(existing.DestinationRanges), dedupSorted(desired.DestinationRanges)) {
-		problems = append(problems, fmt.Sprintf("destinationRanges %v (expected %v)", existing.DestinationRanges, desired.DestinationRanges))
+		problems = append(problems, fmt.Sprintf("destinationRanges [%s] (expected %v)", sanitizeList(existing.DestinationRanges, ", "), desired.DestinationRanges))
 	}
 	if len(existing.Allowed) > 0 || !equalFirewallRuleLists(existing.Denied, desired.Denied) {
 		problems = append(problems, "denied rules do not match deny all")
@@ -241,12 +313,12 @@ func validateHostScopedDestinationRanges(ranges []string, ipv6 bool) (map[netip.
 	for _, raw := range ranges {
 		p, err := netip.ParsePrefix(raw)
 		if err != nil {
-			problems = append(problems, fmt.Sprintf("invalid destination CIDR %q", raw))
+			problems = append(problems, fmt.Sprintf("invalid destination CIDR %q", shellquote.Sanitize(raw)))
 			continue
 		}
 		wrongFamily := (ipv6 && !p.Addr().Is6()) || (!ipv6 && !p.Addr().Is4())
 		if wrongFamily || p.Bits() != wantBits {
-			problems = append(problems, fmt.Sprintf("overly broad or wrong-family destination CIDR %q (expected %s host scope)", raw, familyName))
+			problems = append(problems, fmt.Sprintf("overly broad or wrong-family destination CIDR %q (expected %s host scope)", shellquote.Sanitize(raw), familyName))
 			continue
 		}
 		hosts[p.Masked()] = struct{}{}

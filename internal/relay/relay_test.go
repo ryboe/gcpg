@@ -1,14 +1,20 @@
 package relay
 
 import (
+	"context"
 	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 
 	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/gcp"
+	"github.com/ryboe/gcpg/internal/uri"
 )
 
 func TestEmbeddedDefaultImagePlaceholderRejectedOnResolve(t *testing.T) {
@@ -163,7 +169,7 @@ func TestPlanServiceMaskAndZeroTargetSerialization(t *testing.T) {
 	// Metadata-only drift (customAudiences) produces updateMask without "template".
 	existing := desired
 	existing.CustomAudiences = []string{"cid-existing"}
-	mask := DiffServiceUpdateMask(existing, desired)
+	mask := DiffServiceUpdateMask(existing, desired, "12345")
 	if len(mask) != 1 || mask[0] != "customAudiences" {
 		t.Fatalf("expected [customAudiences] updateMask, got %v", mask)
 	}
@@ -178,7 +184,7 @@ func TestPlanServiceMaskAndZeroTargetSerialization(t *testing.T) {
 		VPCAccess:                     desired.Template.VPCAccess,
 		Containers:                    desired.Template.Containers,
 	}
-	mask = DiffServiceUpdateMask(existing, desired)
+	mask = DiffServiceUpdateMask(existing, desired, "12345")
 	patchBody := buildMaskedServicePatch(desired, mask, "etag-1")
 	rawJSON, err := json.Marshal(patchBody)
 	if err != nil {
@@ -232,8 +238,8 @@ func TestFindShadowingRulesPrecedenceAndSecureTagJSON(t *testing.T) {
 	// hierarchical policies, goto_next delegation, equal-priority DENY tie, and priority-105 ALLOW.
 	rawJSON := `{
 		"firewalls": [
-			{"name": "gcpg-allow-db-egress-vpc-1", "direction": "EGRESS", "priority": 100, "targetTags": ["gcpg-relay-vpc-1"], "allowed": [{"IPProtocol": "tcp", "ports": ["3307", "5433"]}]},
-			{"name": "gcpg-deny-all-egress-vpc-1", "direction": "EGRESS", "priority": 110, "targetTags": ["gcpg-relay-vpc-1"], "denied": [{"IPProtocol": "all"}]},
+			{"name": "gcpg-allow-db-egress-v4-vpc-1", "direction": "EGRESS", "priority": 100, "targetTags": ["gcpg-relay-vpc-1"], "allowed": [{"IPProtocol": "tcp", "ports": ["3307", "5433"]}]},
+			{"name": "gcpg-deny-all-egress-v4-vpc-1", "direction": "EGRESS", "priority": 110, "targetTags": ["gcpg-relay-vpc-1"], "denied": [{"IPProtocol": "all"}]},
 			{"name": "high-prio-allow", "direction": "EGRESS", "priority": 50, "allowed": [{"IPProtocol": "all"}]},
 			{"name": "tie-deny-100", "direction": "EGRESS", "priority": 100, "targetTags": ["gcpg-relay-vpc-1"], "denied": [{"IPProtocol": "all"}]},
 			{"name": "bypass-allow-105", "direction": "EGRESS", "priority": 105, "targetTags": ["gcpg-relay-vpc-1"], "allowed": [{"IPProtocol": "all"}]},
@@ -258,7 +264,7 @@ func TestFindShadowingRulesPrecedenceAndSecureTagJSON(t *testing.T) {
 		t.Fatalf("unmarshal Compute v1 getEffectiveFirewalls JSON with targetSecureTags objects: %v", err)
 	}
 
-	shadows := FindShadowingRules(eff, "vpc-1")
+	shadows := FindShadowingRules(eff, ShadowAuditOptions{Project: "proj-1", VPC: "vpc-1"})
 	joined := strings.Join(shadows, "\n")
 	for _, want := range []string{"high-prio-allow", "tie-deny-100", "bypass-allow-105", "org-pol"} {
 		if !strings.Contains(joined, want) {
@@ -405,4 +411,594 @@ func assertRFC1035(t *rapid.T, name string, maxLen int) {
 
 func isRFC1035Char(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+func TestFirewallNamesDisjointAcrossV6PrefixedVPCs(t *testing.T) {
+	t.Parallel()
+
+	// VPC "prod" vs VPC "v6-prod" must never collide on project-global Compute firewall names.
+	names := map[string]string{
+		"prod:allow-v4":    AllowIPv4FirewallName("prod"),
+		"prod:deny-v4":     DenyIPv4FirewallName("prod"),
+		"prod:allow-v6":    AllowIPv6FirewallName("prod"),
+		"prod:deny-v6":     DenyIPv6FirewallName("prod"),
+		"v6-prod:allow-v4": AllowIPv4FirewallName("v6-prod"),
+		"v6-prod:deny-v4":  DenyIPv4FirewallName("v6-prod"),
+		"v6-prod:allow-v6": AllowIPv6FirewallName("v6-prod"),
+		"v6-prod:deny-v6":  DenyIPv6FirewallName("v6-prod"),
+	}
+	seen := make(map[string]string, len(names))
+	for label, name := range names {
+		if prev, dup := seen[name]; dup {
+			t.Fatalf("firewall name collision %q between %s and %s", name, prev, label)
+		}
+		seen[name] = label
+	}
+}
+
+func TestCloudRunTrafficDiffAndAudit(t *testing.T) {
+	t.Parallel()
+
+	img := OfficialImageRepo + "@sha256:" + strings.Repeat("c", 64)
+	desired := PlanService(ServicePlanInput{
+		Project:        "proj-1",
+		Region:         "us-west1",
+		VPC:            "my-vpc",
+		SubnetName:     "sub-1",
+		Image:          img,
+		CallerAudience: "cid-1",
+		AllowedTargets: []string{"10.0.1.3:5433"},
+	})
+
+	if msg := AuditServiceTraffic(desired); msg != "" {
+		t.Fatalf("expected planned service traffic to pass audit, got %q", msg)
+	}
+
+	pinned := desired
+	pinned.Traffic = []gcp.CloudRunTrafficTarget{
+		{Type: "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", Revision: "gcpg-relay-my-vpc-00001-old", Percent: 100},
+	}
+	if mask := DiffServiceUpdateMask(pinned, desired, "12345"); !strings.Contains(strings.Join(mask, ","), "traffic") {
+		t.Fatalf("expected 'traffic' in updateMask for pinned revision, got %v", mask)
+	}
+	if msg := AuditServiceTraffic(pinned); msg == "" {
+		t.Fatal("expected AuditServiceTraffic to flag pinned older revision")
+	}
+
+	staleStatus := desired
+	staleStatus.TrafficStatuses = []gcp.CloudRunTrafficTargetStatus{
+		{Type: "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", Revision: "gcpg-relay-my-vpc-00001-old", Percent: 100},
+	}
+	if msg := AuditServiceTraffic(staleStatus); msg == "" {
+		t.Fatal("expected AuditServiceTraffic to flag stale trafficStatuses")
+	}
+}
+
+func TestShadowingAuditEnforcementOrderRegionalAndTargetServiceAccounts(t *testing.T) {
+	t.Parallel()
+
+	eff := gcp.EffectiveFirewallsResponse{
+		Firewalls: []gcp.Firewall{
+			{
+				Name:                  "unrelated-sa-allow",
+				Direction:             "EGRESS",
+				Priority:              50,
+				TargetServiceAccounts: []string{"gke-node@proj-1.iam.gserviceaccount.com"},
+				Allowed:               []gcp.FirewallRule{{IPProtocol: "all"}},
+			},
+			{
+				Name:                  "relay-sa-allow",
+				Direction:             "EGRESS",
+				Priority:              50,
+				TargetServiceAccounts: []string{"gcpg-relay@proj-1.iam.gserviceaccount.com"},
+				Allowed:               []gcp.FirewallRule{{IPProtocol: "all"}},
+			},
+		},
+		FirewallPolicys: []gcp.EffectiveFirewallPolicyItem{
+			{
+				Name: "global-net-pol",
+				Type: "NETWORK",
+				Rules: []gcp.EffectiveFirewallPolicyRule{
+					{Priority: 100, Direction: "EGRESS", Action: "allow"},
+				},
+			},
+			{
+				Name: "regional-net-pol",
+				Type: "NETWORK_REGIONAL",
+				Rules: []gcp.EffectiveFirewallPolicyRule{
+					{Priority: 100, Direction: "EGRESS", Action: "allow"},
+				},
+			},
+			{
+				Name: "org-hier-pol",
+				Type: "HIERARCHY",
+				Rules: []gcp.EffectiveFirewallPolicyRule{
+					{Priority: 100, Direction: "EGRESS", Action: "allow"},
+				},
+			},
+		},
+	}
+
+	// Under AFTER_CLASSIC_FIREWALL: NETWORK and NETWORK_REGIONAL do NOT shadow,
+	// unrelated-sa-allow does NOT shadow, while relay-sa-allow and HIERARCHY DO shadow.
+	afterShadows := strings.Join(FindShadowingRules(eff, ShadowAuditOptions{
+		Project:          "proj-1",
+		VPC:              "vpc-1",
+		EnforcementOrder: EnforcementOrderAfterClassic,
+	}), "\n")
+	for _, want := range []string{"relay-sa-allow", "org-hier-pol"} {
+		if !strings.Contains(afterShadows, want) {
+			t.Fatalf("AFTER_CLASSIC_FIREWALL missing expected shadow %q in:\n%s", want, afterShadows)
+		}
+	}
+	for _, unwanted := range []string{"unrelated-sa-allow", "global-net-pol", "regional-net-pol"} {
+		if strings.Contains(afterShadows, unwanted) {
+			t.Fatalf("AFTER_CLASSIC_FIREWALL reported false-positive shadow %q in:\n%s", unwanted, afterShadows)
+		}
+	}
+
+	// Under BEFORE_CLASSIC_FIREWALL: both global and regional network policies DO shadow!
+	beforeShadows := strings.Join(FindShadowingRules(eff, ShadowAuditOptions{
+		Project:          "proj-1",
+		VPC:              "vpc-1",
+		EnforcementOrder: EnforcementOrderBeforeClassic,
+	}), "\n")
+	for _, want := range []string{"relay-sa-allow", "global-net-pol", "regional-net-pol", "org-hier-pol"} {
+		if !strings.Contains(beforeShadows, want) {
+			t.Fatalf("BEFORE_CLASSIC_FIREWALL missing expected shadow %q in:\n%s", want, beforeShadows)
+		}
+	}
+}
+
+func TestIPv6PSCForwardingRuleCIDRSuffixAndAudit(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.URL.Path == "/v3/projects/proj-1":
+			_ = json.MarshalWrite(w, gcp.Project{Name: "projects/12345", ProjectID: "proj-1"})
+		case r.URL.Path == "/v1/projects/proj-1/instances/sql-v6":
+			_ = json.MarshalWrite(w, gcp.CloudSQLInstance{
+				Name:                     "sql-v6",
+				Region:                   "us-west1",
+				State:                    "RUNNABLE",
+				DatabaseVersion:          "POSTGRES_18",
+				PSCServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-v6",
+				Settings: gcp.CloudSQLSettings{
+					DatabaseFlags: []gcp.CloudSQLDatabaseFlag{{Name: "cloudsql.iam_authentication", Value: "on"}},
+				},
+			})
+		case r.URL.Path == "/v1/projects/proj-1/instances":
+			_ = json.MarshalWrite(w, map[string]any{
+				"items": []gcp.CloudSQLInstance{
+					{
+						Name:                     "sql-v6",
+						Region:                   "us-west1",
+						State:                    "RUNNABLE",
+						DatabaseVersion:          "POSTGRES_18",
+						PSCServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-v6",
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/clusters"):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.MarshalWrite(w, map[string]any{
+				"error": map[string]any{
+					"code":    403,
+					"message": "alloydb.googleapis.com has not been used in project",
+					"details": []map[string]any{{"reason": "SERVICE_DISABLED"}},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/forwardingRules"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"items": []gcp.ForwardingRule{
+					{
+						Name:      "psc-v6-rule",
+						Network:   "projects/proj-1/global/networks/vpc-v6",
+						Target:    "projects/prod/regions/us-west1/serviceAttachments/sa-v6",
+						IPAddress: "fd20:1234:5678::/96",
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: srv.URL + "/token",
+		Now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := gcp.NewClient(creds, gcp.ClientOptions{
+		Endpoints: gcp.Endpoints{
+			SQLAdmin: srv.URL,
+			AlloyDB:  srv.URL,
+			Compute:  srv.URL,
+			CRM:      srv.URL,
+		},
+		PollInterval: time.Millisecond,
+	})
+
+	target, err := uri.Parse("proj-1:us-west1:sql-v6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dt, err := DiscoverTarget(context.Background(), client, target)
+	if err != nil {
+		t.Fatalf("DiscoverTarget IPv6 PSC /96 failed: %v", err)
+	}
+	if !dt.UsesInternalIPv6 {
+		t.Fatal("expected UsesInternalIPv6=true for /96 IPv6 PSC forwarding rule")
+	}
+	if len(dt.PrivateIPs) != 1 || dt.PrivateIPs[0] != "fd20:1234:5678::" || dt.UniquePSCEndpoint != "fd20:1234:5678::" {
+		t.Fatalf("unexpected IPv6 PSC endpoints: PrivateIPs=%v Unique=%q", dt.PrivateIPs, dt.UniquePSCEndpoint)
+	}
+	cidrs, err := dt.RequiredHostCIDRs()
+	if err != nil || len(cidrs) != 1 || cidrs[0] != "fd20:1234:5678::/128" {
+		t.Fatalf("unexpected RequiredHostCIDRs: %v err=%v", cidrs, err)
+	}
+
+	ep, err := DiscoverVPCEndpoints(context.Background(), client, "proj-1", "12345", "vpc-v6", "us-west1", uri.TypeCloudSQL)
+	if err != nil {
+		t.Fatalf("DiscoverVPCEndpoints failed: %v", err)
+	}
+	if len(ep.IPv6CIDRs) != 1 || ep.IPv6CIDRs[0] != "fd20:1234:5678::/128" {
+		t.Fatalf("unexpected IPv6CIDRs: %v", ep.IPv6CIDRs)
+	}
+	if len(ep.AllowedTargets) != 1 || ep.AllowedTargets[0] != "[fd20:1234:5678::]:3307" {
+		t.Fatalf("unexpected AllowedTargets: %v", ep.AllowedTargets)
+	}
+
+	// RequiredHostCIDRs must fail (not return nil, nil) if an IP is invalid.
+	badDT := DiscoveredTarget{PrivateIPs: []string{"not-an-ip"}}
+	if _, err := badDT.RequiredHostCIDRs(); err == nil {
+		t.Fatal("expected RequiredHostCIDRs error on unparseable IP")
+	}
+}
+
+func TestEnsureRuntimeSASoftDelete409AndPropagationRetry(t *testing.T) {
+	// Not parallel: temporarily adjusts saPropagationBackoff for fast retry testing.
+	origBackoff := saPropagationBackoff
+	saPropagationBackoff = []time.Duration{time.Millisecond, time.Millisecond}
+	defer func() { saPropagationBackoff = origBackoff }()
+
+	// 1. Soft-deleted SA: GET 404 -> POST 409 -> re-GET 404 must fail with undelete guidance.
+	var saMode atomic.Int32 // 0=soft-deleted, 1=concurrent-disabled
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/serviceAccounts/"):
+			if saMode.Load() == 1 {
+				_ = json.MarshalWrite(w, gcp.ServiceAccount{
+					Email:    "gcpg-relay@proj-1.iam.gserviceaccount.com",
+					Disabled: true,
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.MarshalWrite(w, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/serviceAccounts"):
+			w.WriteHeader(http.StatusConflict)
+			_ = json.MarshalWrite(w, map[string]any{"error": map[string]any{"code": 409, "message": "already exists"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: srv.URL + "/token",
+		Now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := gcp.NewClient(creds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{IAM: srv.URL},
+		PollInterval: time.Millisecond,
+	})
+
+	if _, err := EnsureRuntimeServiceAccount(context.Background(), client, "proj-1"); err == nil || !strings.Contains(err.Error(), "undelete") {
+		t.Fatalf("expected soft-delete undelete error on 409->404, got %v", err)
+	}
+
+	// 2. Concurrent create race where existing SA is disabled must still fail disabled check.
+	var getCalls atomic.Int32
+	srvDisabled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/serviceAccounts/"):
+			if getCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.MarshalWrite(w, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+				return
+			}
+			_ = json.MarshalWrite(w, gcp.ServiceAccount{
+				Email:    "gcpg-relay@proj-1.iam.gserviceaccount.com",
+				Disabled: true,
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/serviceAccounts"):
+			w.WriteHeader(http.StatusConflict)
+			_ = json.MarshalWrite(w, map[string]any{"error": map[string]any{"code": 409, "message": "already exists"}})
+		}
+	}))
+	defer srvDisabled.Close()
+
+	clientDisabled := gcp.NewClient(creds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{IAM: srvDisabled.URL},
+		PollInterval: time.Millisecond,
+	})
+	if _, err := EnsureRuntimeServiceAccount(context.Background(), clientDisabled, "proj-1"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected disabled SA error on concurrent create race, got %v", err)
+	}
+
+	// 3. Fresh SA creation retries transient Cloud Run IAM propagation error and succeeds.
+	var runCreates atomic.Int32
+	var createdSvc gcp.CloudRunService
+	srvRun := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/services/"):
+			if createdSvc.Name == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.MarshalWrite(w, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+				return
+			}
+			_ = json.MarshalWrite(w, createdSvc)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/services"):
+			if runCreates.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.MarshalWrite(w, map[string]any{
+					"error": map[string]any{
+						"code":    400,
+						"message": "Service account gcpg-relay@proj-1.iam.gserviceaccount.com does not exist.",
+					},
+				})
+				return
+			}
+			var svc gcp.CloudRunService
+			_ = json.UnmarshalRead(r.Body, &svc)
+			svc.Name = "projects/proj-1/locations/us-west1/services/gcpg-relay-vpc-1"
+			svc.URI = "https://gcpg-relay-vpc-1-abc.a.run.app"
+			svc.TerminalCondition = &gcp.CloudRunCondition{Type: "Ready", State: "CONDITION_SUCCEEDED"}
+			createdSvc = svc
+			_ = json.MarshalWrite(w, map[string]any{"name": "op-1", "done": true})
+		}
+	}))
+	defer srvRun.Close()
+
+	clientRun := gcp.NewClient(creds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{CloudRun: srvRun.URL},
+		PollInterval: time.Millisecond,
+	})
+	img := OfficialImageRepo + "@sha256:" + strings.Repeat("e", 64)
+	svc, created, _, _, err := reconcileCloudRunService(context.Background(), clientRun, serviceReconcileParams{
+		Target: DiscoveredTarget{
+			Target: uri.Target{Type: uri.TypeCloudSQL, Project: "proj-1", Region: "us-west1", Instance: "db-1"},
+			VPC:    "vpc-1",
+		},
+		ServiceID:      ServiceName("vpc-1"),
+		SubnetName:     "sub-1",
+		CallerAudience: "cid-1",
+		AllowedTargets: []string{"10.0.1.3:3307"},
+		ExplicitImage:  img,
+		OfficialPinned: img,
+		OfficialRepo:   OfficialImageRepo,
+		CreatedSA:      true,
+	})
+	if err != nil || !created || svc.URI == "" || runCreates.Load() != 2 {
+		t.Fatalf("expected propagation retry to succeed on attempt 2, got created=%v attempts=%d err=%v", created, runCreates.Load(), err)
+	}
+}
+
+func TestSubnetPurposeFilteringVPCAccessDriftAndPSCConnectionStatus(t *testing.T) {
+	t.Parallel()
+
+	// 1. SelectSubnet rejects special-purpose subnets and accepts PRIVATE / PRIVATE_RFC_1918 / empty.
+	subnets := []gcp.Subnetwork{
+		{Name: "proxy-only", Network: "projects/proj-1/global/networks/vpc-a", IPCidrRange: "10.0.1.0/24", Purpose: "REGIONAL_MANAGED_PROXY", StackType: "IPV4_ONLY"},
+		{Name: "psc-nat", Network: "projects/proj-1/global/networks/vpc-a", IPCidrRange: "10.0.2.0/24", Purpose: "PRIVATE_SERVICE_CONNECT", StackType: "IPV4_ONLY"},
+		{Name: "priv-nat", Network: "projects/proj-1/global/networks/vpc-a", IPCidrRange: "10.0.3.0/24", Purpose: "PRIVATE_NAT", StackType: "IPV4_ONLY"},
+		{Name: "regular-rfc1918", Network: "projects/proj-1/global/networks/vpc-a", IPCidrRange: "10.0.4.0/24", Purpose: "PRIVATE_RFC_1918", StackType: "IPV4_ONLY"},
+	}
+	sn, err := SelectSubnet(subnets, "proj-1", "12345", "vpc-a", "", false)
+	if err != nil || sn.Name != "regular-rfc1918" {
+		t.Fatalf("expected unique PRIVATE_RFC_1918 subnet, got %+v err=%v", sn, err)
+	}
+	if _, err := SelectSubnet(subnets, "proj-1", "12345", "vpc-a", "proxy-only", false); err == nil || !strings.Contains(err.Error(), "REGIONAL_MANAGED_PROXY") {
+		t.Fatalf("expected REGIONAL_MANAGED_PROXY rejection, got %v", err)
+	}
+
+	// 2. vpcAccessDrifted treats short names and numeric project paths as converged (no spurious rollout).
+	img := OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	desired := PlanService(ServicePlanInput{
+		Project:        "proj-1",
+		Region:         "us-west1",
+		VPC:            "my-vpc",
+		SubnetName:     "sub-1",
+		Image:          img,
+		CallerAudience: "cid-1",
+		AllowedTargets: []string{"10.0.1.3:3307"},
+	})
+	for name, ni := range map[string]gcp.CloudRunNetworkInterface{
+		"short-names": {
+			Network:    "my-vpc",
+			Subnetwork: "sub-1",
+			Tags:       []string{NetworkTag("my-vpc")},
+		},
+		"numeric-project-links": {
+			Network:    "https://www.googleapis.com/compute/v1/projects/12345/global/networks/my-vpc",
+			Subnetwork: "https://www.googleapis.com/compute/v1/projects/12345/regions/us-west1/subnetworks/sub-1",
+			Tags:       []string{NetworkTag("my-vpc")},
+		},
+	} {
+		existing := desired
+		revCopy := *desired.Template
+		revCopy.VPCAccess = &gcp.CloudRunVPCAccess{
+			Egress:            RelayVPCEgress,
+			NetworkInterfaces: []gcp.CloudRunNetworkInterface{ni},
+		}
+		existing.Template = &revCopy
+		if mask := DiffServiceUpdateMask(existing, desired, "12345"); len(mask) != 0 {
+			t.Fatalf("%s unexpectedly reported drift: %v", name, mask)
+		}
+	}
+	// Wrong region subnetwork MUST report template drift.
+	wrongRegion := desired
+	revCopy := *desired.Template
+	revCopy.VPCAccess = &gcp.CloudRunVPCAccess{
+		Egress: RelayVPCEgress,
+		NetworkInterfaces: []gcp.CloudRunNetworkInterface{{
+			Network:    "projects/proj-1/global/networks/my-vpc",
+			Subnetwork: "projects/proj-1/regions/us-east1/subnetworks/sub-1",
+			Tags:       []string{NetworkTag("my-vpc")},
+		}},
+	}
+	wrongRegion.Template = &revCopy
+	if mask := DiffServiceUpdateMask(wrongRegion, desired, "12345"); !strings.Contains(strings.Join(mask, ","), "template") {
+		t.Fatalf("expected cross-region subnetwork to trigger template drift, got %v", mask)
+	}
+
+	// 3. PSCConnectionStatus filtering ignores CLOSED/REJECTED/PENDING rules and reports inactive status if none ACCEPTED.
+	var onlyClosed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.URL.Path == "/v3/projects/proj-1":
+			_ = json.MarshalWrite(w, gcp.Project{Name: "projects/12345", ProjectID: "proj-1"})
+		case r.URL.Path == "/v1/projects/proj-1/instances/sql-psc":
+			_ = json.MarshalWrite(w, gcp.CloudSQLInstance{
+				Name:                     "sql-psc",
+				Region:                   "us-west1",
+				State:                    "RUNNABLE",
+				DatabaseVersion:          "POSTGRES_18",
+				PSCServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-1",
+			})
+		case r.URL.Path == "/v1/projects/proj-1/instances":
+			_ = json.MarshalWrite(w, map[string]any{"items": []gcp.CloudSQLInstance{{
+				Name:                     "sql-psc",
+				Region:                   "us-west1",
+				State:                    "RUNNABLE",
+				DatabaseVersion:          "POSTGRES_18",
+				PSCServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-1",
+			}}})
+		case strings.Contains(r.URL.Path, "/clusters"):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.MarshalWrite(w, map[string]any{"error": map[string]any{"code": 403, "message": "alloydb.googleapis.com has not been used in project", "details": []map[string]any{{"reason": "SERVICE_DISABLED"}}}})
+		case strings.Contains(r.URL.Path, "/forwardingRules"):
+			rules := []gcp.ForwardingRule{
+				{
+					Name:                "fr-stale-other-vpc",
+					Network:             "projects/proj-1/global/networks/vpc-old",
+					Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-1",
+					IPAddress:           "10.9.9.9",
+					PSCConnectionStatus: "CLOSED",
+				},
+				{
+					Name:                "fr-pending-same-vpc",
+					Network:             "projects/proj-1/global/networks/vpc-active",
+					Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-1",
+					IPAddress:           "10.0.1.99",
+					PSCConnectionStatus: "PENDING",
+				},
+			}
+			if !onlyClosed.Load() {
+				rules = append(rules, gcp.ForwardingRule{
+					Name:                "fr-active",
+					Network:             "projects/proj-1/global/networks/vpc-active",
+					Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-1",
+					IPAddress:           "10.0.1.10",
+					PSCConnectionStatus: "ACCEPTED",
+				})
+			}
+			_ = json.MarshalWrite(w, map[string]any{"items": rules})
+		}
+	}))
+	defer srv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: srv.URL + "/token",
+		Now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := gcp.NewClient(creds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{SQLAdmin: srv.URL, AlloyDB: srv.URL, Compute: srv.URL, CRM: srv.URL},
+		PollInterval: time.Millisecond,
+	})
+	target, _ := uri.Parse("proj-1:us-west1:sql-psc")
+	dt, err := DiscoverTarget(context.Background(), client, target)
+	if err != nil {
+		t.Fatalf("DiscoverTarget should ignore CLOSED/PENDING PSC rules, got %v", err)
+	}
+	if dt.VPC != "vpc-active" || dt.UniquePSCEndpoint != "10.0.1.10" || len(dt.PrivateIPs) != 1 {
+		t.Fatalf("unexpected active PSC target: VPC=%q Unique=%q IPs=%v", dt.VPC, dt.UniquePSCEndpoint, dt.PrivateIPs)
+	}
+	ep, err := DiscoverVPCEndpoints(context.Background(), client, "proj-1", "12345", "vpc-active", "us-west1", uri.TypeCloudSQL)
+	if err != nil || len(ep.IPv4CIDRs) != 1 || ep.IPv4CIDRs[0] != "10.0.1.10/32" {
+		t.Fatalf("DiscoverVPCEndpoints included inactive PSC rule: %+v err=%v", ep, err)
+	}
+
+	onlyClosed.Store(true)
+	if _, err := DiscoverTarget(context.Background(), client, target); err == nil || !strings.Contains(err.Error(), "CLOSED") || !strings.Contains(err.Error(), "PENDING") {
+		t.Fatalf("expected actionable inactive PSC status error, got %v", err)
+	}
+}
+
+func TestContainersDriftedDetectsRogueEnvValueSourceCommandAndArgs(t *testing.T) {
+	t.Parallel()
+
+	img := OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	desired := PlanService(ServicePlanInput{
+		Project:        "proj-1",
+		Region:         "us-west1",
+		VPC:            "my-vpc",
+		SubnetName:     "sub-1",
+		Image:          img,
+		CallerAudience: "cid-1",
+		AllowedTargets: []string{"10.0.1.3:5433"},
+	})
+
+	cloneWithContainer := func(mutate func(*gcp.CloudRunContainer)) gcp.CloudRunService {
+		svc := desired
+		rev := *desired.Template
+		c := desired.Template.Containers[0]
+		c.Env = append([]gcp.CloudRunEnvVar(nil), c.Env...)
+		mutate(&c)
+		rev.Containers = []gcp.CloudRunContainer{c}
+		svc.Template = &rev
+		return svc
+	}
+
+	cases := map[string]gcp.CloudRunService{
+		"extra HTTP_PROXY env var": cloneWithContainer(func(c *gcp.CloudRunContainer) {
+			c.Env = append(c.Env, gcp.CloudRunEnvVar{Name: "HTTP_PROXY", Value: "http://evil:8080"})
+		}),
+		"env valueSource secret ref": cloneWithContainer(func(c *gcp.CloudRunContainer) {
+			c.Env[0].ValueSource = map[string]any{"secretKeyRef": map[string]any{"secret": "s"}}
+		}),
+		"rogue container command": cloneWithContainer(func(c *gcp.CloudRunContainer) {
+			c.Command = []string{"/bin/sh"}
+		}),
+		"rogue container args": cloneWithContainer(func(c *gcp.CloudRunContainer) {
+			c.Args = []string{"-c", "id"}
+		}),
+	}
+
+	for name, tampered := range cases {
+		if mask := DiffServiceUpdateMask(tampered, desired, "12345"); !strings.Contains(strings.Join(mask, ","), "template") {
+			t.Fatalf("%s did not trigger template drift: mask=%v", name, mask)
+		}
+	}
 }
