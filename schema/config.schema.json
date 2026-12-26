@@ -2,17 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ryboe/gcpg/schema/config.schema.json",
   "title": "gcpg configuration",
-  "type": "object",
+  "type": ["object", "null"],
   "additionalProperties": false,
   "properties": {
     "default_postgres_client": {
-      "type": "string",
-      "minLength": 1,
-      "pattern": "\\S",
+      "type": ["string", "null"],
+      "pattern": "^$|^\\S([^\\x00-\\x1f\\x7f]*\\S)?$",
       "description": "Default PostgreSQL client binary or path invoked by `gcpg connect` (defaults to \"psql\")."
     },
     "instances": {
-      "type": "array",
+      "type": ["array", "null"],
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -39,21 +38,18 @@
             "description": "Cloud SQL (<project>:<region>:<instance>) or AlloyDB (projects/<project>/locations/<region>/clusters/<cluster>/instances/<instance>) URI."
           },
           "credentials_path": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "\\S",
+            "type": ["string", "null"],
+            "pattern": "^$|^\\S([^\\x00-\\x1f\\x7f]*\\S)?$",
             "description": "Optional path to an ADC or Service Account JSON file (~ is expanded at runtime)."
           },
           "default_db_name": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "\\S",
+            "type": ["string", "null"],
+            "pattern": "^$|^\\S([^\\x00-\\x1f\\x7f]*\\S)?$",
             "description": "Optional default PostgreSQL database name (defaults to \"postgres\")."
           },
           "pg_options": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "\\S",
+            "type": ["string", "null"],
+            "pattern": "^$|^[A-Za-z_][A-Za-z0-9_.]*=([^\\x00-\\x1f\\x7f]*\\S)?$",
             "description": "Optional space-separated PostgreSQL GUC key=value options (e.g. \"default_transaction_read_only=on statement_timeout=30s\")."
           }
         }

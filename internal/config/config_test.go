@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -590,5 +591,72 @@ func TestConfigNullRootRefreshLockingAndParentDirSymlink(t *testing.T) {
 	}
 	if _, err := Load(filepath.Join(linkDir, "config.yaml")); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("expected symlinked parent dir rejection on Load, got %v", err)
+	}
+}
+
+func TestConsistencyValidationCanonicalCredsAndAddNormalization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Reject leading/trailing whitespace and newlines/control chars across config fields.
+	badConfigs := []string{
+		"default_postgres_client: \" psql\"\n",
+		"default_postgres_client: \"psql\\n\"\n",
+		"instances:\n  - name: db-1\n    connection_uri: proj-a:us-west1:sql-1\n    credentials_path: \" ~/sa.json\"\n",
+		"instances:\n  - name: db-1\n    connection_uri: proj-a:us-west1:sql-1\n    default_db_name: \"app\\n\"\n",
+		"instances:\n  - name: db-1\n    connection_uri: proj-a:us-west1:sql-1\n    pg_options: \" default_transaction_read_only=on\"\n",
+		"instances:\n  - name: db-1\n    connection_uri: proj-a:us-west1:sql-1\n    pg_options: \"default_transaction_read_only=on\\n\"\n",
+	}
+	for _, raw := range badConfigs {
+		if _, err := ParseAndValidate([]byte(raw)); err == nil {
+			t.Errorf("expected ParseAndValidate to reject malformed whitespace/control-char config:\n%s", raw)
+		}
+	}
+
+	// Verify schema/config.schema.json is valid JSON allowing empty/null optional fields.
+	schemaBytes, err := os.ReadFile(filepath.Join("..", "..", "schema", "config.schema.json"))
+	if err != nil {
+		t.Fatalf("read config.schema.json: %v", err)
+	}
+	var schemaDoc map[string]any
+	if err := json.Unmarshal(schemaBytes, &schemaDoc); err != nil {
+		t.Fatalf("config.schema.json is not valid JSON: %v", err)
+	}
+
+	// 2. Canonical credentials_path detects ~/sa.json vs <home>/sa.json as duplicate endpoints.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("os.UserHomeDir: %v", err)
+	}
+	absSA := filepath.Join(home, "gcpg-test-sa.json")
+	dupCredsYAML := fmt.Sprintf(`instances:
+  - name: db-tilde
+    connection_uri: proj-a:us-west1:sql-1
+    credentials_path: ~/gcpg-test-sa.json
+  - name: db-abs
+    connection_uri: proj-a:us-west1:sql-1
+    credentials_path: %q
+`, absSA)
+	if _, err := ParseAndValidate([]byte(dupCredsYAML)); err == nil || !strings.Contains(err.Error(), "duplicate connection_uri") {
+		t.Fatalf("expected duplicate connection_uri error for ~/sa.json vs %s, got %v", absSA, err)
+	}
+
+	// 3. Direct AddInstance normalizes DefaultDBName == "postgres" to "" (matching UpdateInstance).
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loaded.AddInstance(Instance{
+		Name:          "db-default",
+		ConnectionURI: "proj-a:us-west1:sql-1",
+		DefaultDBName: DefaultDBName,
+	}); err != nil {
+		t.Fatalf("AddInstance failed: %v", err)
+	}
+	if loaded.Config.Instances[0].DefaultDBName != "" {
+		t.Fatalf("expected AddInstance to normalize default_db_name='postgres' to empty, got %q", loaded.Config.Instances[0].DefaultDBName)
+	}
+	if strings.Contains(string(loaded.Raw), "default_db_name") {
+		t.Fatalf("expected omitted default_db_name in serialized YAML, got:\n%s", string(loaded.Raw))
 	}
 }

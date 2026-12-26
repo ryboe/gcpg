@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -64,10 +65,19 @@ func newCredCache() *credCache {
 }
 
 func resolveCredCacheKey(rc *runContext, configCredsPath string) (string, error) {
+	var (
+		resolved string
+		err      error
+	)
 	if os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") == "" && configCredsPath == "" && rc.app.AuthOptions.DefaultADCPath != "" {
-		return config.ExpandHome(rc.app.AuthOptions.DefaultADCPath)
+		resolved, err = config.ExpandHome(rc.app.AuthOptions.DefaultADCPath)
+	} else {
+		resolved, err = auth.ResolveCredentialPath(configCredsPath)
 	}
-	return auth.ResolveCredentialPath(configCredsPath)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(resolved), nil
 }
 
 func (c *credCache) load(rc *runContext, configCredsPath string) (*auth.Credentials, error) {

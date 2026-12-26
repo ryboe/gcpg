@@ -4,6 +4,8 @@ README.md
 docs
 initial_spec.md
 schema
+gcpg
+gcpg-relay
 cmd/gcpg
 internal/auth
 internal/cli

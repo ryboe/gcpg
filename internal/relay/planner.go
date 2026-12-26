@@ -3,6 +3,7 @@ package relay
 import (
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -438,11 +439,27 @@ func FirewallMatches(existing, desired gcp.Firewall, project, projectNumber, vpc
 		existing.Priority != desired.Priority ||
 		len(existing.TargetServiceAccounts) > 0 ||
 		!slices.Equal(dedupSorted(existing.TargetTags), dedupSorted(desired.TargetTags)) ||
-		!slices.Equal(dedupSorted(existing.DestinationRanges), dedupSorted(desired.DestinationRanges)) {
+		!slices.Equal(canonicalDestinationRanges(existing.DestinationRanges), canonicalDestinationRanges(desired.DestinationRanges)) {
 		return false
 	}
 	return equalFirewallRuleLists(existing.Allowed, desired.Allowed) &&
 		equalFirewallRuleLists(existing.Denied, desired.Denied)
+}
+
+func canonicalDestinationRanges(ranges []string) []string {
+	if len(ranges) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ranges))
+	for _, raw := range ranges {
+		trimmed := strings.TrimSpace(raw)
+		if p, err := netip.ParsePrefix(trimmed); err == nil && p.IsValid() && !p.Addr().Is4In6() {
+			out = append(out, p.Masked().String())
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return dedupSorted(out)
 }
 
 func equalFirewallRuleLists(a, b []gcp.FirewallRule) bool {

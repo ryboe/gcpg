@@ -3523,3 +3523,101 @@ func TestPerformanceStatusAndRelayListDeduplicateCalls(t *testing.T) {
 		t.Fatalf("expected relay list across 2 regions with same creds to hit /token once, got %d", listTokHits)
 	}
 }
+
+func TestConsistencyProxyPortCanonicalCredsAndConnectPreflight(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	// 1. Canonical credentials_path yields identical deterministic proxy_port for ~/sa.json and <home>/sa.json.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("os.UserHomeDir: %v", err)
+	}
+	cfgTilde := filepath.Join(dir, "tilde.yaml")
+	cfgAbs := filepath.Join(dir, "abs.yaml")
+	st := newBaseFakeGCPState()
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgTilde, "config", "add", "db-1",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", "~/gcpg-port-test.json",
+	}); code != 0 {
+		t.Fatalf("config add tilde failed: %s", errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgAbs, "config", "add", "db-1",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", filepath.Join(home, "gcpg-port-test.json"),
+	}); code != 0 {
+		t.Fatalf("config add abs failed: %s", errOut.String())
+	}
+	listPort := func(path string) int {
+		a, o, e := newTestApp(srv, "", false)
+		if code := a.Run(context.Background(), []string{"--config", path, "config", "list", "--json"}); code != 0 {
+			t.Fatalf("config list failed: %s", e.String())
+		}
+		var items []listItemJSON
+		if err := json.Unmarshal(o.Bytes(), &items); err != nil {
+			t.Fatalf("unmarshal list: %v", err)
+		}
+		return items[0].ProxyPort
+	}
+	if pTilde, pAbs := listPort(cfgTilde), listPort(cfgAbs); pTilde != pAbs {
+		t.Fatalf("expected identical proxy_port for ~/ and expanded home path: %d != %d", pTilde, pAbs)
+	}
+
+	// 2. Connect preflight checks: empty PrivateIPs, relay NOT_READY, and invalid relay URI fail fast.
+	cfgPath := filepath.Join(dir, "connect.yaml")
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-sql",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add my-sql failed: %s", errOut.String())
+	}
+	img := relay.OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", img}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+
+	// 2a. Relay NOT_READY fails fast before opening tunnel.
+	st.mu.Lock()
+	svc := st.runServices["us-west1/gcpg-relay-vpc-main"]
+	svc.TerminalCondition = &gcp.CloudRunCondition{Type: "Ready", State: "CONDITION_FAILED", Message: "revision crashed"}
+	st.runServices["us-west1/gcpg-relay-vpc-main"] = svc
+	st.mu.Unlock()
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "connect", "my-sql", "--", "/bin/sh", "-c", "exit 0"}); code == 0 || !strings.Contains(errOut.String(), "is not ready") || !strings.Contains(errOut.String(), "revision crashed") {
+		t.Fatalf("expected NOT_READY relay failure, code=%d stderr=%q", code, errOut.String())
+	}
+
+	// 2b. Invalid relay URI fails fast before opening tunnel.
+	st.mu.Lock()
+	svc.TerminalCondition = &gcp.CloudRunCondition{Type: "Ready", State: "CONDITION_SUCCEEDED"}
+	svc.URI = "http://not-run-app.example.com"
+	st.runServices["us-west1/gcpg-relay-vpc-main"] = svc
+	st.mu.Unlock()
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "connect", "my-sql", "--", "/bin/sh", "-c", "exit 0"}); code == 0 || !strings.Contains(errOut.String(), "invalid service URI") {
+		t.Fatalf("expected invalid relay URI failure, code=%d stderr=%q", code, errOut.String())
+	}
+
+	// 2c. Empty discovered PrivateIPs fails fast with actionable message.
+	st.mu.Lock()
+	sqlInst := st.sqlInstances["sql-1"]
+	sqlInst.IPAddresses = nil
+	st.sqlInstances["sql-1"] = sqlInst
+	st.mu.Unlock()
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "connect", "my-sql", "--", "/bin/sh", "-c", "exit 0"}); code == 0 || !strings.Contains(errOut.String(), "no discovered private or PSC endpoint IP") {
+		t.Fatalf("expected empty PrivateIPs preflight failure, code=%d stderr=%q", code, errOut.String())
+	}
+}
