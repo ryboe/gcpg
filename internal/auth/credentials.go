@@ -51,20 +51,15 @@ type Options struct {
 }
 
 type cachedToken struct {
-	token string
-	exp   time.Time
+	token  string
+	exp    time.Time
+	claims *JWTClaims
 }
 
-type inflightCall struct {
-	done    chan struct{}
-	updates map[string]cachedToken
-	err     error
-}
-
-type emailFlight struct {
-	done  chan struct{}
-	email string
-	err   error
+type detachedFlight[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
 }
 
 // Credentials is the unified in-memory credential loader supporting both
@@ -87,11 +82,11 @@ type Credentials struct {
 	httpClient   *http.Client
 	nowFn        func() time.Time
 
-	mu          sync.Mutex
-	cache       map[string]cachedToken
-	inflight    map[string]*inflightCall
-	cachedEmail string
-	emailFlight *emailFlight
+	mu           sync.Mutex
+	cache        map[string]cachedToken
+	tokenFlights map[string]*detachedFlight[map[string]cachedToken]
+	cachedEmail  string
+	emailFlights map[string]*detachedFlight[string]
 }
 
 // ResolveCredentialPath resolves the credential JSON path using the precedence:
@@ -195,7 +190,7 @@ func readCredentialFile(path string) (data []byte, warnMsg, fixCmd string, err e
 		return nil, "", "", fmt.Errorf("credentials path %s is not a regular file", shellquote.Sanitize(path))
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		fixCmd = shellquote.FormatCommand("chmod", "600", path)
+		fixCmd = shellquote.FormatChmodCommand("600", path)
 		warnMsg = fmt.Sprintf("credential file %s has mode %04o (accessible to group/others); run: %s",
 			shellquote.Sanitize(path), perm, fixCmd)
 	}
@@ -239,6 +234,9 @@ func buildServiceAccountCreds(data []byte, sourcePath string, raw rawADCFile, op
 	if raw.ClientEmail == "" || raw.PrivateKey == "" {
 		return nil, errors.New("service_account credentials JSON is missing client_email or private_key")
 	}
+	if err := validatePrincipalEmail(raw.ClientEmail); err != nil {
+		return nil, fmt.Errorf("invalid service_account client_email: %w", err)
+	}
 	if opts.TokenURL == "" && raw.TokenURI != "" {
 		if err := validateHTTPSTokenURI(raw.TokenURI); err != nil {
 			return nil, fmt.Errorf("invalid service_account token_uri: %w", err)
@@ -256,7 +254,31 @@ func validateHTTPSTokenURI(rawURI string) error {
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return fmt.Errorf("token_uri %q must use https:// with a non-empty host", rawURI)
 	}
+	if u.User != nil {
+		return fmt.Errorf("token_uri %q must not contain userinfo", rawURI)
+	}
+	if u.Port() != "" {
+		return fmt.Errorf("token_uri %q must not specify a custom port", rawURI)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("token_uri %q must not contain query or fragment", rawURI)
+	}
+	if u.Path == "" || u.Path == "/" || strings.Contains(u.Path, "..") {
+		return fmt.Errorf("token_uri %q must have a valid token path", rawURI)
+	}
+	if !isTrustedGoogleTokenHost(strings.ToLower(u.Hostname())) {
+		return fmt.Errorf("token_uri host %q is not a trusted Google OAuth2 endpoint", u.Hostname())
+	}
 	return nil
+}
+
+func isTrustedGoogleTokenHost(host string) bool {
+	switch host {
+	case "oauth2.googleapis.com", "www.googleapis.com", "accounts.google.com":
+		return true
+	default:
+		return false
+	}
 }
 
 func newCredentialsBase(data []byte, sourcePath string, raw rawADCFile, key *rsa.PrivateKey, opts Options) *Credentials {
@@ -275,6 +297,12 @@ func newCredentialsBase(data []byte, sourcePath string, raw rawADCFile, key *rsa
 	client := opts.HTTPClient
 	if client == nil {
 		client = NewSecureHTTPClient(20*time.Second, nil)
+	} else {
+		// Always clone and enforce fail-closed CheckRedirect so Bearer tokens and
+		// SA JWT assertions are never forwarded across HTTP 3xx redirects.
+		copied := *client
+		copied.CheckRedirect = blockAllRedirects
+		client = &copied
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -296,7 +324,8 @@ func newCredentialsBase(data []byte, sourcePath string, raw rawADCFile, key *rsa
 		httpClient:   client,
 		nowFn:        nowFn,
 		cache:        make(map[string]cachedToken),
-		inflight:     make(map[string]*inflightCall),
+		tokenFlights: make(map[string]*detachedFlight[map[string]cachedToken]),
+		emailFlights: make(map[string]*detachedFlight[string]),
 	}
 }
 

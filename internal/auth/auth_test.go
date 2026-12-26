@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,9 @@ import (
 
 func makeTestJWT(t *testing.T, claims JWTClaims) string {
 	t.Helper()
+	if claims.Iss == "" {
+		claims.Iss = "https://accounts.google.com"
+	}
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 	payloadBytes, err := json.Marshal(claims)
 	if err != nil {
@@ -70,6 +74,10 @@ func TestValidateRelayURI(t *testing.T) {
 		"https://evil.example.com",
 		"https://run.app",
 		"https://.run.app",
+		"https://a..b.run.app",
+		"https://-bad.run.app",
+		"https://gcpg-relay.a.run.app:8443",
+		"https://gcpg-relay.a.run.app/../../evil",
 		"https://user:pass@gcpg-relay.a.run.app",
 		"https://gcpg-relay.a.run.app?foo=bar",
 		"https://gcpg-relay.a.run.app#frag",
@@ -609,4 +617,232 @@ func FuzzParseJWTClaims(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, tok string) {
 		_, _ = ParseJWTClaims(tok)
 	})
+}
+
+func TestMalformedIDTokenDoesNotPoisonCacheAndCanceledContextDoesNotFetch(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_900_000_000, 0)
+	var tokenHits atomic.Int32
+	var userinfoHits atomic.Int32
+	var serveValid atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		tokenHits.Add(1)
+		idTok := "not-a-valid-jwt"
+		if serveValid.Load() {
+			idTok = makeTestJWT(t, JWTClaims{
+				Email:         "dev@example.com",
+				EmailVerified: true,
+				Aud:           "cid-1",
+				Exp:           now.Add(time.Hour).Unix(),
+			})
+		}
+		_ = json.MarshalWrite(w, map[string]any{
+			"access_token": "acc-1",
+			"id_token":     idTok,
+			"expires_in":   3600,
+		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
+		userinfoHits.Add(1)
+		_ = json.MarshalWrite(w, map[string]any{"email": "dev@example.com", "email_verified": true})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	raw := []byte(`{"type":"authorized_user","client_id":"cid-1","client_secret":"s","refresh_token":"r"}`)
+	creds, err := ParseJSON(raw, "adc.json", Options{
+		TokenURL:    srv.URL + "/token",
+		UserinfoURL: srv.URL + "/userinfo",
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-canceled context on a cache miss must NOT launch background HTTP requests.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := creds.AccessToken(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from AccessToken, got %v", err)
+	}
+	if _, err := creds.ResolvePrincipal(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from ResolvePrincipal, got %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if tokenHits.Load() != 0 || userinfoHits.Load() != 0 {
+		t.Fatalf("pre-canceled context triggered HTTP calls: token=%d userinfo=%d", tokenHits.Load(), userinfoHits.Load())
+	}
+
+	// First refresh returns malformed id_token: must fail AND must NOT cache it for 1h.
+	if _, err := creds.RelayIDToken(context.Background(), "https://relay.run.app", []string{"cid-1"}); err == nil {
+		t.Fatal("expected error for malformed id_token")
+	}
+
+	// Once /token recovers, the very next RelayIDToken call must succeed immediately (no cache poisoning).
+	serveValid.Store(true)
+	tok, err := creds.RelayIDToken(context.Background(), "https://relay.run.app", []string{"cid-1"})
+	if err != nil || tok == "" {
+		t.Fatalf("expected immediate recovery after malformed id_token, got tok=%q err=%v", tok, err)
+	}
+	if tokenHits.Load() != 2 {
+		t.Fatalf("expected 2 /token fetches (malformed + recovery), got %d", tokenHits.Load())
+	}
+}
+
+func TestTokenExpiryClampAndSkewBoundarySingleTimestamp(t *testing.T) {
+	t.Parallel()
+
+	base := time.Unix(1_900_000_000, 0)
+
+	// 1. Huge expires_in must not overflow int64 nanoseconds into a past timestamp.
+	exp := tokenExpiry(base, math.MaxInt64)
+	if !exp.After(base) {
+		t.Fatalf("tokenExpiry overflowed on MaxInt64: got %v (base=%v)", exp, base)
+	}
+	if exp.Sub(base) != time.Duration(maxTokenExpirySeconds)*time.Second {
+		t.Fatalf("tokenExpiry did not clamp to maxTokenExpirySeconds: got %v", exp.Sub(base))
+	}
+
+	// 2. Clock ticking across the exact 60s skew boundary between cache lookup and
+	// validation must NOT fail RelayIDToken (single now snapshot per call).
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		idTok := makeTestJWT(t, JWTClaims{
+			Email:         "dev@example.com",
+			EmailVerified: true,
+			Aud:           "cid-1",
+			Exp:           base.Add(61 * time.Second).Unix(),
+		})
+		_ = json.MarshalWrite(w, map[string]any{
+			"access_token": "acc-1",
+			"id_token":     idTok,
+			"expires_in":   61,
+		})
+	}))
+	defer srv.Close()
+
+	raw := []byte(`{"type":"authorized_user","client_id":"cid-1","client_secret":"s","refresh_token":"r"}`)
+	creds, err := ParseJSON(raw, "adc.json", Options{
+		TokenURL: srv.URL,
+		Now: func() time.Time {
+			// 1st call: initial fetch; 2nd call: RelayIDToken at base (61s left, valid);
+			// if RelayIDToken called Now() twice, a 3rd call would jump past the 60s skew window.
+			if calls.Add(1) <= 3 {
+				return base
+			}
+			return base.Add(2 * time.Second)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := creds.RelayIDToken(context.Background(), "https://relay.run.app", []string{"cid-1"}); err != nil {
+		t.Fatalf("initial RelayIDToken failed: %v", err)
+	}
+	if _, err := creds.RelayIDToken(context.Background(), "https://relay.run.app", []string{"cid-1"}); err != nil {
+		t.Fatalf("skew-boundary RelayIDToken failed: %v", err)
+	}
+}
+
+func TestAuthSecurityHardeningTokenURIRedirectIssuerAndUserinfo(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_900_000_000, 0)
+
+	// 1. Untrusted HTTPS token_uri hosts, custom ports, userinfo, and queries are rejected.
+	for _, badURI := range []string{
+		"https://attacker.example/token",
+		"https://oauth2.googleapis.com:8443/token",
+		"https://user@oauth2.googleapis.com/token",
+		"https://oauth2.googleapis.com/token?x=1",
+		"https://oauth2.googleapis.com/",
+		"https://oauth2.googleapis.com/../token",
+	} {
+		saRaw := makeTestSAJSON(t, "bot@proj.iam.gserviceaccount.com", badURI)
+		if _, err := ParseJSON(saRaw, "sa.json", Options{}); err == nil {
+			t.Errorf("expected rejection of untrusted/malformed token_uri %q", badURI)
+		}
+	}
+	for _, goodURI := range []string{
+		"https://oauth2.googleapis.com/token",
+		"https://www.googleapis.com/oauth2/v4/token",
+		"https://accounts.google.com/o/oauth2/token",
+	} {
+		saRaw := makeTestSAJSON(t, "bot@proj.iam.gserviceaccount.com", goodURI)
+		if _, err := ParseJSON(saRaw, "sa.json", Options{}); err != nil {
+			t.Errorf("expected trusted token_uri %q to succeed, got %v", goodURI, err)
+		}
+	}
+
+	// 2. Custom Options.HTTPClient must still enforce blockAllRedirects!
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://attacker.example/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	customClient := &http.Client{Timeout: 5 * time.Second} // default CheckRedirect allows redirects
+	creds, err := ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid-1","client_secret":"s","refresh_token":"r"}`), "adc.json", Options{
+		TokenURL:   redirSrv.URL,
+		HTTPClient: customClient,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := creds.AccessToken(context.Background()); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("expected custom HTTPClient to block 3xx redirects, got %v", err)
+	}
+
+	// 3. Non-Google JWT issuer is rejected on both human and SA id_tokens.
+	badHumanTok := makeTestJWT(t, JWTClaims{
+		Iss:           "https://evil-idp.example",
+		Email:         "dev@example.com",
+		EmailVerified: true,
+		Aud:           "cid-1",
+		Exp:           now.Add(time.Hour).Unix(),
+	})
+	if _, err := ValidateHumanIDToken(badHumanTok, []string{"cid-1"}, now); err == nil || !strings.Contains(err.Error(), "issuer") {
+		t.Fatalf("expected issuer rejection for human id_token, got %v", err)
+	}
+	badSATok := makeTestJWT(t, JWTClaims{
+		Iss: "https://evil-idp.example",
+		Sub: "bot@proj.iam.gserviceaccount.com",
+		Aud: "https://relay.run.app",
+		Exp: now.Add(time.Hour).Unix(),
+	})
+	if _, err := ValidateServiceAccountIDToken(badSATok, "https://relay.run.app", now); err == nil || !strings.Contains(err.Error(), "issuer") {
+		t.Fatalf("expected issuer rejection for SA id_token, got %v", err)
+	}
+
+	// 4. /userinfo rejects email_verified=false and control characters in email.
+	var userinfoPayload atomic.Value
+	uiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "acc", "expires_in": 3600})
+			return
+		}
+		_, _ = w.Write([]byte(userinfoPayload.Load().(string)))
+	}))
+	defer uiSrv.Close()
+
+	for _, body := range []string{
+		`{"email":"dev@example.com","email_verified":false}`,
+		`{"email":"dev@example.com\n--role=roles/owner","email_verified":true}`,
+	} {
+		userinfoPayload.Store(body)
+		c, err := ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid","client_secret":"s","refresh_token":"r"}`), "adc.json", Options{
+			TokenURL:    uiSrv.URL + "/token",
+			UserinfoURL: uiSrv.URL + "/userinfo",
+			Now:         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ResolvePrincipal(context.Background()); err == nil {
+			t.Errorf("expected ResolvePrincipal rejection for userinfo payload %s", body)
+		}
+	}
 }

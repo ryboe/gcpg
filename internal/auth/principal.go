@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/ryboe/gcpg/internal/shellquote"
 )
 
 // PrincipalInfo holds the IAM principal email, derived Postgres username, and
@@ -34,46 +36,22 @@ func (c *Credentials) ResolvePrincipal(ctx context.Context) (PrincipalInfo, erro
 }
 
 func (c *Credentials) resolveHumanEmailSingleflight(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	if c.cachedEmail != "" {
-		email := c.cachedEmail
-		c.mu.Unlock()
-		return email, nil
-	}
-	if call := c.emailFlight; call != nil {
-		c.mu.Unlock()
-		return waitEmailFlight(ctx, call)
-	}
-	call := &emailFlight{done: make(chan struct{})}
-	c.emailFlight = call
-	c.mu.Unlock()
-
-	go func() {
-		fetchCtx, cancel := detachedRefreshContext(ctx)
-		defer cancel()
-		email, err := c.fetchUserinfoEmail(fetchCtx)
-
-		c.mu.Lock()
-		c.emailFlight = nil
-		if err == nil {
+	return runDetachedFlight(
+		ctx,
+		&c.mu,
+		c.emailFlights,
+		"email",
+		func() (string, bool) {
+			if c.cachedEmail == "" {
+				return "", false
+			}
+			return c.cachedEmail, true
+		},
+		c.fetchUserinfoEmail,
+		func(email string) {
 			c.cachedEmail = email
-		}
-		call.email = email
-		call.err = err
-		close(call.done)
-		c.mu.Unlock()
-	}()
-
-	return waitEmailFlight(ctx, call)
-}
-
-func waitEmailFlight(ctx context.Context, call *emailFlight) (string, error) {
-	select {
-	case <-call.done:
-		return call.email, call.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
+		},
+	)
 }
 
 func humanPrincipal(email string) PrincipalInfo {
@@ -135,8 +113,25 @@ func (c *Credentials) fetchUserinfoEmail(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(body, &info); err != nil {
 		return "", fmt.Errorf("decode OIDC userinfo response: %w", err)
 	}
-	if info.Email == "" {
-		return "", errors.New("OIDC userinfo response did not include an email address")
+	if !info.EmailVerified {
+		return "", errors.New("OIDC userinfo email_verified claim is false or missing")
+	}
+	if err := validatePrincipalEmail(info.Email); err != nil {
+		return "", fmt.Errorf("OIDC userinfo returned invalid email: %w", err)
 	}
 	return info.Email, nil
+}
+
+func validatePrincipalEmail(email string) error {
+	if email == "" {
+		return errors.New("email address is empty")
+	}
+	if shellquote.Sanitize(email) != email || strings.ContainsAny(email, " \t\r\n") {
+		return errors.New("email address contains control characters or whitespace")
+	}
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" || strings.ContainsRune(domain, '@') {
+		return errors.New("email address is malformed")
+	}
+	return nil
 }
