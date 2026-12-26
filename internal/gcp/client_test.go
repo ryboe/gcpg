@@ -367,3 +367,92 @@ func TestWaitCloudRunServiceReadyWaitsForObservedGeneration(t *testing.T) {
 		t.Fatalf("unexpected converged generations: gen=%d observed=%d", svc.Generation, svc.ObservedGeneration)
 	}
 }
+
+func TestListPagesSendsCorrectPaginationParams(t *testing.T) {
+	t.Parallel()
+
+	seen := make(map[string]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		q := r.URL.Query()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/locations"):
+			seen["run-locations"] = q.Get("pageSize")
+			_ = json.MarshalWrite(w, map[string]any{"locations": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/services"):
+			seen["run-services"] = q.Get("pageSize")
+			_ = json.MarshalWrite(w, map[string]any{"services": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/subnetworks"):
+			seen["compute-subnets"] = q.Get("maxResults")
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/forwardingRules"):
+			seen["compute-fr"] = q.Get("maxResults")
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		case strings.Contains(r.URL.Path, "/clusters/-/instances"):
+			seen["alloydb-instances"] = q.Get("pageSize")
+			_ = json.MarshalWrite(w, map[string]any{"instances": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/clusters"):
+			seen["alloydb-clusters"] = q.Get("pageSize")
+			_ = json.MarshalWrite(w, map[string]any{"clusters": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/instances"):
+			seen["sql-instances"] = q.Get("maxResults")
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: srv.URL + "/token",
+		Now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(creds, ClientOptions{
+		Endpoints:    Endpoints{SQLAdmin: srv.URL, AlloyDB: srv.URL, Compute: srv.URL, CloudRun: srv.URL},
+		PollInterval: time.Millisecond,
+	})
+
+	ctx := context.Background()
+	if _, err := client.ListCloudRunLocations(ctx, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListCloudRunServices(ctx, "p", "us-west1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListSubnetworks(ctx, "p", "us-west1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListForwardingRules(ctx, "p", "us-west1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListCloudSQLInstances(ctx, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListAlloyDBClusters(ctx, "p", "us-west1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListAlloyDBInstances(ctx, "p", "us-west1", "-"); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]string{
+		"run-locations":     "500",
+		"run-services":      "1000",
+		"compute-subnets":   "500",
+		"compute-fr":        "500",
+		"sql-instances":     "1000",
+		"alloydb-clusters":  "1000",
+		"alloydb-instances": "1000",
+	}
+	for k, wantVal := range want {
+		if seen[k] != wantVal {
+			t.Errorf("%s pagination param = %q, want %q", k, seen[k], wantVal)
+		}
+	}
+}

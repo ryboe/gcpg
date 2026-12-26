@@ -25,8 +25,10 @@ const (
 	flightKeySAAccess       = "flight:sa:access"
 )
 
-func cacheKeySAID(serviceURI string) string  { return "id:sa:" + serviceURI }
-func flightKeySAID(serviceURI string) string { return "flight:sa:id:" + serviceURI }
+func cacheKeySAID(serviceURI string) string      { return "id:sa:" + serviceURI }
+func flightKeySAID(serviceURI string) string     { return "flight:sa:id:" + serviceURI }
+func cacheKeySAAccessScope(scope string) string  { return "access:sa:" + scope }
+func flightKeySAAccessScope(scope string) string { return "flight:sa:access:" + scope }
 
 func detachedRefreshContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), singleflightRefreshTimeout)
@@ -36,24 +38,50 @@ func detachedRefreshContext(ctx context.Context) (context.Context, context.Cance
 // Concurrent callers share a single in-flight refresh whose network call is
 // detached from any individual caller's cancellation.
 func (c *Credentials) AccessToken(ctx context.Context) (string, time.Time, error) {
+	return c.ScopedAccessToken(ctx, "", IDTokenSkewBuffer)
+}
+
+// ScopedAccessToken returns a cached or freshly refreshed OAuth2 access token
+// valid for at least minValidity. For authorized_user ADC, Google's refresh
+// grant ignores requested scopes so all callers share the single cached user
+// access token; for service_account JSON, non-default scopes (e.g.
+// sqlservice.login, alloydb.login) are minted and cached with least-privilege
+// scope isolation.
+func (c *Credentials) ScopedAccessToken(ctx context.Context, scope string, minValidity time.Duration) (string, time.Time, error) {
+	if minValidity < IDTokenSkewBuffer {
+		minValidity = IDTokenSkewBuffer
+	}
 	now := c.nowFn()
-	var updates map[string]cachedToken
-	var err error
+	var (
+		cacheKey string
+		updates  map[string]cachedToken
+		err      error
+	)
 	if c.Type == TypeAuthorizedUser {
-		updates, err = c.refreshAuthorizedUserSingleflight(ctx, cacheKeyAccess, now)
+		cacheKey = cacheKeyAccess
+		updates, err = c.refreshAuthorizedUserSingleflight(ctx, cacheKeyAccess, now, minValidity)
 	} else {
-		updates, err = c.doTokenFlight(ctx, cacheKeyAccess, flightKeySAAccess, now, func(fetchCtx context.Context) (map[string]cachedToken, error) {
-			tok, exp, err := c.exchangeServiceAccountAccessToken(fetchCtx)
-			if err != nil {
-				return nil, err
+		if scope == "" {
+			scope = cloudPlatformScope
+		}
+		flightKey := flightKeySAAccess
+		cacheKey = cacheKeyAccess
+		if scope != cloudPlatformScope {
+			cacheKey = cacheKeySAAccessScope(scope)
+			flightKey = flightKeySAAccessScope(scope)
+		}
+		updates, err = c.doTokenFlight(ctx, cacheKey, flightKey, now, minValidity, func(fetchCtx context.Context) (map[string]cachedToken, error) {
+			tok, exp, exErr := c.exchangeServiceAccountAccessTokenForScope(fetchCtx, scope)
+			if exErr != nil {
+				return nil, exErr
 			}
-			return map[string]cachedToken{cacheKeyAccess: {token: tok, exp: exp}}, nil
+			return map[string]cachedToken{cacheKey: {token: tok, exp: exp}}, nil
 		})
 	}
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	tok := updates[cacheKeyAccess]
+	tok := updates[cacheKey]
 	if tok.token == "" {
 		return "", time.Time{}, errors.New("OAuth token refresh returned empty access_token")
 	}
@@ -125,9 +153,9 @@ func (c *Credentials) fetchCachedOrMintIDToken(ctx context.Context, serviceURI s
 	var updates map[string]cachedToken
 	var err error
 	if c.Type == TypeAuthorizedUser {
-		updates, err = c.refreshAuthorizedUserSingleflight(ctx, cacheKey, now)
+		updates, err = c.refreshAuthorizedUserSingleflight(ctx, cacheKey, now, IDTokenSkewBuffer)
 	} else {
-		updates, err = c.doTokenFlight(ctx, cacheKey, flightKeySAID(serviceURI), now, func(fetchCtx context.Context) (map[string]cachedToken, error) {
+		updates, err = c.doTokenFlight(ctx, cacheKey, flightKeySAID(serviceURI), now, IDTokenSkewBuffer, func(fetchCtx context.Context) (map[string]cachedToken, error) {
 			tok, err := c.exchangeServiceAccountIDToken(fetchCtx, serviceURI)
 			if err != nil {
 				return nil, err
@@ -145,8 +173,8 @@ func (c *Credentials) fetchCachedOrMintIDToken(ctx context.Context, serviceURI s
 	return tok, nil
 }
 
-func (c *Credentials) refreshAuthorizedUserSingleflight(ctx context.Context, wantCacheKey string, now time.Time) (map[string]cachedToken, error) {
-	return c.doTokenFlight(ctx, wantCacheKey, flightKeyAuthorizedUser, now, func(fetchCtx context.Context) (map[string]cachedToken, error) {
+func (c *Credentials) refreshAuthorizedUserSingleflight(ctx context.Context, wantCacheKey string, now time.Time, minValidity time.Duration) (map[string]cachedToken, error) {
+	return c.doTokenFlight(ctx, wantCacheKey, flightKeyAuthorizedUser, now, minValidity, func(fetchCtx context.Context) (map[string]cachedToken, error) {
 		accessTok, accessExp, idCached, err := c.refreshAuthorizedUser(fetchCtx)
 		if err != nil {
 			return nil, err
@@ -162,9 +190,9 @@ func (c *Credentials) refreshAuthorizedUserSingleflight(ctx context.Context, wan
 	})
 }
 
-func (c *Credentials) getValidCachedLocked(cacheKey string, now time.Time) (cachedToken, bool) {
+func (c *Credentials) getValidCachedLocked(cacheKey string, now time.Time, minValidity time.Duration) (cachedToken, bool) {
 	tok, ok := c.cache[cacheKey]
-	if !ok || tok.token == "" || !tok.exp.After(now.Add(IDTokenSkewBuffer)) {
+	if !ok || tok.token == "" || !tok.exp.After(now.Add(minValidity)) {
 		return cachedToken{}, false
 	}
 	return tok, true
@@ -175,6 +203,7 @@ func (c *Credentials) doTokenFlight(
 	cacheKey string,
 	flightKey string,
 	now time.Time,
+	minValidity time.Duration,
 	fetch func(fetchCtx context.Context) (map[string]cachedToken, error),
 ) (map[string]cachedToken, error) {
 	return runDetachedFlight(
@@ -183,7 +212,7 @@ func (c *Credentials) doTokenFlight(
 		c.tokenFlights,
 		flightKey,
 		func() (map[string]cachedToken, bool) {
-			tok, ok := c.getValidCachedLocked(cacheKey, now)
+			tok, ok := c.getValidCachedLocked(cacheKey, now, minValidity)
 			if !ok {
 				return nil, false
 			}
@@ -322,9 +351,9 @@ func (c *Credentials) refreshAuthorizedUser(ctx context.Context) (string, time.T
 	return resp.AccessToken, accessExp, idCached, nil
 }
 
-func (c *Credentials) exchangeServiceAccountAccessToken(ctx context.Context) (string, time.Time, error) {
+func (c *Credentials) exchangeServiceAccountAccessTokenForScope(ctx context.Context, scope string) (string, time.Time, error) {
 	assertion, err := SignServiceAccountJWT(
-		c.privateKey, c.privateKeyID, c.ClientEmail, c.tokenURL, cloudPlatformScope, "", c.nowFn(),
+		c.privateKey, c.privateKeyID, c.ClientEmail, c.tokenURL, scope, "", c.nowFn(),
 	)
 	if err != nil {
 		return "", time.Time{}, err

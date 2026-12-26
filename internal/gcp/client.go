@@ -472,13 +472,17 @@ func ensureDeadline(ctx context.Context, fallback time.Duration) (context.Contex
 func listPages[Page, Item any](
 	ctx context.Context,
 	c *Client,
-	baseURL, quotaProject string,
+	baseURL, quotaProject, pageParam string,
+	pageSize int,
 	extract func(Page) ([]Item, string),
 ) ([]Item, error) {
 	var all []Item
 	pageToken := ""
 	for {
 		params := url.Values{}
+		if pageParam != "" && pageSize > 0 {
+			params.Set(pageParam, strconv.Itoa(pageSize))
+		}
 		if pageToken != "" {
 			params.Set("pageToken", pageToken)
 		}

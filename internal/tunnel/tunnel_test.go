@@ -23,7 +23,9 @@ import (
 
 	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/pgoptions"
+	"github.com/ryboe/gcpg/internal/relay"
 	"github.com/ryboe/gcpg/internal/relayserver"
+	"github.com/ryboe/gcpg/internal/uri"
 )
 
 func buildTestJWT(t *testing.T, claims auth.JWTClaims) string {
@@ -1275,5 +1277,79 @@ func TestKeepalivePingTimeoutSurfacesClearError(t *testing.T) {
 	_, readErr := conn.Read(buf)
 	if readErr == nil || !strings.Contains(readErr.Error(), "WebSocket keepalive ping timed out") {
 		t.Fatalf("expected keepalive ping timeout error, got %v", readErr)
+	}
+}
+
+func TestConnectorAuthCredentialsSharesTokensAndQuotaProject(t *testing.T) {
+	t.Parallel()
+
+	var tokenHits atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tokenHits.Add(1)
+		_ = json.MarshalWrite(w, map[string]any{"access_token": "shared-tok", "expires_in": 3600})
+	}))
+	defer tokenSrv.Close()
+
+	userCreds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: tokenSrv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prime gcpg's auth cache (simulating DiscoverTarget).
+	if _, _, err := userCreds.AccessToken(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	apiCreds := newConnectorAuthCredentials(userCreds, "", "proj-target", auth.IDTokenSkewBuffer)
+	loginCreds := newConnectorAuthCredentials(userCreds, cloudSQLLoginScope, "", connectorLoginMinValidity)
+
+	apiTok, err := apiCreds.Token(context.Background())
+	if err != nil || apiTok.Value != "shared-tok" {
+		t.Fatalf("unexpected apiCreds token: tok=%+v err=%v", apiTok, err)
+	}
+	loginTok, err := loginCreds.Token(context.Background())
+	if err != nil || loginTok.Value != "shared-tok" {
+		t.Fatalf("unexpected loginCreds token: tok=%+v err=%v", loginTok, err)
+	}
+	if got := tokenHits.Load(); got != 1 {
+		t.Fatalf("expected 1 total OAuth token exchange across gcpg + connector API + IAM login, got %d", got)
+	}
+	if qp, err := apiCreds.QuotaProjectID(context.Background()); err != nil || qp != "proj-target" {
+		t.Fatalf("apiCreds.QuotaProjectID = (%q, %v), want (proj-target, nil)", qp, err)
+	}
+	if qp, err := loginCreds.QuotaProjectID(context.Background()); err != nil || qp != "" {
+		t.Fatalf("loginCreds.QuotaProjectID = (%q, %v), want (\"\", nil)", qp, err)
+	}
+
+	// Verify NewConnectorDialer initializes both Cloud SQL and AlloyDB dialers cleanly without extra OAuth hits.
+	relayDialer, err := NewRelayDialer(RelayDialerConfig{
+		ServiceURI: "https://gcpg-relay-test.run.app",
+		Creds:      userCreds,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlTarget, _ := uri.Parse("proj-target:us-west1:sql-1")
+	sqlDialer, err := NewConnectorDialer(context.Background(), userCreds, relay.DiscoveredTarget{
+		Target:       sqlTarget,
+		Connectivity: relay.ModePSA,
+	}, relayDialer)
+	if err != nil {
+		t.Fatalf("NewConnectorDialer(CloudSQL) failed: %v", err)
+	}
+	_ = sqlDialer.Close()
+
+	adbTarget, _ := uri.Parse("projects/proj-target/locations/us-west1/clusters/c1/instances/primary")
+	adbDialer, err := NewConnectorDialer(context.Background(), userCreds, relay.DiscoveredTarget{
+		Target:       adbTarget,
+		Connectivity: relay.ModePSA,
+	}, relayDialer)
+	if err != nil {
+		t.Fatalf("NewConnectorDialer(AlloyDB) failed: %v", err)
+	}
+	_ = adbDialer.Close()
+	if got := tokenHits.Load(); got != 1 {
+		t.Fatalf("NewConnectorDialer triggered extra OAuth token exchanges: hits=%d, want 1", got)
 	}
 }

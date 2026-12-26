@@ -178,7 +178,7 @@ type testIAMPermissionsResponse struct {
 // Cloud Run exposes projects.locations.list on the v1 REST path.
 func (c *Client) ListCloudRunLocations(ctx context.Context, project string) ([]string, error) {
 	base := fmt.Sprintf("%s/v1/projects/%s/locations", c.endpoints.CloudRun, url.PathEscape(project))
-	return listPages(ctx, c, base, project, func(p listCloudRunLocationsResponse) ([]string, string) {
+	return listPages(ctx, c, base, project, "pageSize", 500, func(p listCloudRunLocationsResponse) ([]string, string) {
 		regions := make([]string, 0, len(p.Locations))
 		for _, loc := range p.Locations {
 			if loc.LocationID != "" {
@@ -193,7 +193,7 @@ func (c *Client) ListCloudRunLocations(ctx context.Context, project string) ([]s
 func (c *Client) ListCloudRunServices(ctx context.Context, project, region string) ([]CloudRunService, error) {
 	base := fmt.Sprintf("%s/v2/projects/%s/locations/%s/services",
 		c.endpoints.CloudRun, url.PathEscape(project), url.PathEscape(region))
-	return listPages(ctx, c, base, project, func(p listCloudRunServicesResponse) ([]CloudRunService, string) {
+	return listPages(ctx, c, base, project, "pageSize", 1000, func(p listCloudRunServicesResponse) ([]CloudRunService, string) {
 		return p.Services, p.NextPageToken
 	})
 }

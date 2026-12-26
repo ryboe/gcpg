@@ -75,16 +75,17 @@ func (c *Client) GetAlloyDBInstance(ctx context.Context, project, region, cluste
 func (c *Client) ListAlloyDBClusters(ctx context.Context, project, region string) ([]AlloyDBCluster, error) {
 	base := fmt.Sprintf("%s/v1/projects/%s/locations/%s/clusters",
 		c.endpoints.AlloyDB, url.PathEscape(project), url.PathEscape(region))
-	return listPages(ctx, c, base, project, func(p listAlloyDBClustersResponse) ([]AlloyDBCluster, string) {
+	return listPages(ctx, c, base, project, "pageSize", 1000, func(p listAlloyDBClustersResponse) ([]AlloyDBCluster, string) {
 		return p.Clusters, p.NextPageToken
 	})
 }
 
-// ListAlloyDBInstances lists all AlloyDB instances in a cluster.
+// ListAlloyDBInstances lists all AlloyDB instances in a cluster (or pass "-"
+// as cluster to list all instances across every cluster in region in one call).
 func (c *Client) ListAlloyDBInstances(ctx context.Context, project, region, cluster string) ([]AlloyDBInstance, error) {
 	base := fmt.Sprintf("%s/v1/projects/%s/locations/%s/clusters/%s/instances",
 		c.endpoints.AlloyDB, url.PathEscape(project), url.PathEscape(region), url.PathEscape(cluster))
-	return listPages(ctx, c, base, project, func(p listAlloyDBInstancesResponse) ([]AlloyDBInstance, string) {
+	return listPages(ctx, c, base, project, "pageSize", 1000, func(p listAlloyDBInstancesResponse) ([]AlloyDBInstance, string) {
 		return p.Instances, p.NextPageToken
 	})
 }

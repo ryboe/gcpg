@@ -9,6 +9,7 @@ import (
 	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -865,5 +866,113 @@ func TestMissingCredentialsErrorHints(t *testing.T) {
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", missing)
 	if _, err := Load("", Options{}); err == nil || !strings.Contains(err.Error(), "GOOGLE_APPLICATION_CREDENTIALS") || strings.Contains(err.Error(), "application-default login") {
 		t.Fatalf("expected GOOGLE_APPLICATION_CREDENTIALS hint without ADC login, got %v", err)
+	}
+}
+
+func TestScopedAccessTokenCachingAndMinValidity(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1700000000, 0)
+	var mu sync.Mutex
+	curNow := now
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curNow
+	}
+
+	var tokenHits atomic.Int32
+	var seenScopes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenHits.Add(1)
+		_ = r.ParseForm()
+		if assertion := r.FormValue("assertion"); assertion != "" {
+			parts := strings.Split(assertion, ".")
+			if len(parts) == 3 {
+				if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+					var claims map[string]any
+					if json.Unmarshal(payload, &claims) == nil {
+						if sc, ok := claims["scope"].(string); ok {
+							mu.Lock()
+							seenScopes = append(seenScopes, sc)
+							mu.Unlock()
+						}
+					}
+				}
+			}
+		}
+		_ = json.MarshalWrite(w, map[string]any{
+			"access_token": fmt.Sprintf("tok-%d", n),
+			"expires_in":   600, // 10 minutes
+		})
+	}))
+	defer srv.Close()
+
+	// 1. authorized_user shares ONE cached access token across all scopes and honors minValidity.
+	userCreds, err := ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid","client_secret":"s","refresh_token":"r"}`), "adc.json", Options{
+		TokenURL: srv.URL,
+		Now:      getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, _, err := userCreds.AccessToken(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, _, err := userCreds.ScopedAccessToken(context.Background(), "https://www.googleapis.com/auth/sqlservice.login", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t3, _, err := userCreds.ScopedAccessToken(context.Background(), "https://www.googleapis.com/auth/alloydb.login", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if t1 != t2 || t2 != t3 || tokenHits.Load() != 1 {
+		t.Fatalf("expected 1 shared user token hit, got hits=%d tokens=(%q,%q,%q)", tokenHits.Load(), t1, t2, t3)
+	}
+
+	// Advance clock by 6 minutes: 4 minutes remaining -> still valid for default 60s skew,
+	// but triggers a refresh when caller requires minValidity=5m (Cloud SQL cert buffer).
+	mu.Lock()
+	curNow = now.Add(6 * time.Minute)
+	mu.Unlock()
+	if got, _, err := userCreds.AccessToken(context.Background()); err != nil || got != t1 || tokenHits.Load() != 1 {
+		t.Fatalf("expected cached token for 60s minValidity, got %q hits=%d err=%v", got, tokenHits.Load(), err)
+	}
+	if got, _, err := userCreds.ScopedAccessToken(context.Background(), "https://www.googleapis.com/auth/sqlservice.login", 5*time.Minute); err != nil || got == t1 || tokenHits.Load() != 2 {
+		t.Fatalf("expected refresh for 5m minValidity when only 4m left, got %q hits=%d err=%v", got, tokenHits.Load(), err)
+	}
+
+	// 2. service_account keeps cloud-platform and sqlservice.login downscoped and separately cached.
+	saJSON := makeTestSAJSON(t, "bot@proj.iam.gserviceaccount.com", srv.URL)
+	saCreds, err := ParseJSON(saJSON, "sa.json", Options{
+		TokenURL: srv.URL,
+		Now:      getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saAPI1, _, err := saCreds.AccessToken(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saAPI2, _, err := saCreds.ScopedAccessToken(context.Background(), "", IDTokenSkewBuffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saLogin1, _, err := saCreds.ScopedAccessToken(context.Background(), "https://www.googleapis.com/auth/sqlservice.login", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saLogin2, _, err := saCreds.ScopedAccessToken(context.Background(), "https://www.googleapis.com/auth/sqlservice.login", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saAPI1 != saAPI2 || saLogin1 != saLogin2 || saAPI1 == saLogin1 {
+		t.Fatalf("expected distinct cached SA tokens per scope: api=(%q,%q) login=(%q,%q)", saAPI1, saAPI2, saLogin1, saLogin2)
+	}
+	if len(seenScopes) != 2 || seenScopes[0] != cloudPlatformScope || seenScopes[1] != "https://www.googleapis.com/auth/sqlservice.login" {
+		t.Fatalf("unexpected SA JWT scopes minted: %v", seenScopes)
 	}
 }

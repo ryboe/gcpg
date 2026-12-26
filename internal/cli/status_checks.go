@@ -16,8 +16,8 @@ import (
 	"github.com/ryboe/gcpg/internal/uri"
 )
 
-func runCredentialsCheck(rc *runContext, credCache *statusCredCache, rt config.ResolvedTarget) (*auth.Credentials, auth.PrincipalInfo, statusCheckJSON) {
-	creds, err := credCache.load(rc, rt.CredentialsPath)
+func runCredentialsCheck(rc *runContext, credsCache *credCache, rt config.ResolvedTarget) (*auth.Credentials, auth.PrincipalInfo, statusCheckJSON) {
+	creds, err := credsCache.load(rc, rt.CredentialsPath)
 	if err != nil {
 		return nil, auth.PrincipalInfo{}, statusCheckJSON{
 			Name:        "credentials",
@@ -133,15 +133,15 @@ func iamFlagFixCommand(dt relay.DiscoveredTarget) string {
 	return ""
 }
 
-func runRelayCheck(ctx context.Context, client *gcp.Client, creds *auth.Credentials, principal auth.PrincipalInfo, dt relay.DiscoveredTarget, rt config.ResolvedTarget) (*gcp.CloudRunService, statusCheckJSON) {
+func runRelayCheck(ctx context.Context, client *gcp.Client, evalCache *statusEvalCache, creds *auth.Credentials, principal auth.PrincipalInfo, dt relay.DiscoveredTarget, rt config.ResolvedTarget) (*gcp.CloudRunService, statusCheckJSON) {
 	serviceID := relay.ServiceName(dt.VPC)
 	targetLabel := targetCLIArg(rt)
 
-	svc, err := client.GetCloudRunService(ctx, dt.Target.Project, dt.Target.Region, serviceID)
+	svc, err := evalCache.getCloudRunService(ctx, client, creds.Path, dt.Target.Project, dt.Target.Region, serviceID)
 	if err != nil {
 		return nil, relayFetchErrorCheck(dt, serviceID, targetLabel, principal, err)
 	}
-	return &svc, auditRelayService(ctx, client, creds, principal, dt, svc, serviceID, targetLabel)
+	return &svc, auditRelayService(ctx, client, evalCache, creds, principal, dt, svc, serviceID, targetLabel)
 }
 
 func relayFetchErrorCheck(dt relay.DiscoveredTarget, serviceID, targetLabel string, principal auth.PrincipalInfo, err error) statusCheckJSON {
@@ -167,11 +167,11 @@ func relayFetchErrorCheck(dt relay.DiscoveredTarget, serviceID, targetLabel stri
 	}
 }
 
-func auditRelayService(ctx context.Context, client *gcp.Client, creds *auth.Credentials, principal auth.PrincipalInfo, dt relay.DiscoveredTarget, svc gcp.CloudRunService, serviceID, targetLabel string) statusCheckJSON {
+func auditRelayService(ctx context.Context, client *gcp.Client, evalCache *statusEvalCache, creds *auth.Credentials, principal auth.PrincipalInfo, dt relay.DiscoveredTarget, svc gcp.CloudRunService, serviceID, targetLabel string) statusCheckJSON {
 	reconcileCmd := gcp.RelayCreateCommand(targetLabel)
 	issues, auditNotes, fixes := collectRelayServiceIssues(creds, dt, svc, reconcileCmd)
 
-	if vpcErr := checkRelayVPCInterface(ctx, client, dt, svc); vpcErr != nil {
+	if vpcErr := checkRelayVPCInterface(ctx, client, evalCache, creds.Path, dt, svc); vpcErr != nil {
 		issues = append(issues, vpcErr.Error())
 		fixes = append(fixes, remediationForRelayVPCError(dt.Target.Project, principal.IAMMember, reconcileCmd, vpcErr)...)
 	}
@@ -277,7 +277,7 @@ func remediationForComputeAPIError(project, member string, err error) []string {
 	}
 }
 
-func checkRelayVPCInterface(ctx context.Context, client *gcp.Client, dt relay.DiscoveredTarget, svc gcp.CloudRunService) error {
+func checkRelayVPCInterface(ctx context.Context, client *gcp.Client, evalCache *statusEvalCache, credKey string, dt relay.DiscoveredTarget, svc gcp.CloudRunService) error {
 	if svc.Template == nil || svc.Template.VPCAccess == nil || len(svc.Template.VPCAccess.NetworkInterfaces) == 0 {
 		return fmt.Errorf("missing Direct VPC Egress networkInterfaces configuration")
 	}
@@ -296,7 +296,7 @@ func checkRelayVPCInterface(ctx context.Context, client *gcp.Client, dt relay.Di
 	if err != nil {
 		return err
 	}
-	subnets, err := client.ListSubnetworks(ctx, dt.Target.Project, dt.Target.Region)
+	subnets, err := evalCache.listSubnetworks(ctx, client, credKey, dt.Target.Project, dt.Target.Region)
 	if err != nil {
 		return fmt.Errorf("verify relay subnet %q: %w", shellquote.Sanitize(subnetName), err)
 	}
@@ -373,14 +373,25 @@ func runFirewallCheck(ctx context.Context, client *gcp.Client, principal auth.Pr
 	}
 }
 
-func runIAMCheck(ctx context.Context, client *gcp.Client, creds *auth.Credentials, principal auth.PrincipalInfo, dt relay.DiscoveredTarget, relaySvc *gcp.CloudRunService) statusCheckJSON {
+func runIAMCheck(
+	ctx context.Context,
+	client *gcp.Client,
+	evalCache *statusEvalCache,
+	creds *auth.Credentials,
+	principal auth.PrincipalInfo,
+	dt relay.DiscoveredTarget,
+	relaySvc *gcp.CloudRunService,
+	projPerms []string,
+	grantedProj []string,
+	projPermsErr error,
+) statusCheckJSON {
 	var missing []string
 	var fixes []string
 	serviceID := relay.ServiceName(dt.VPC)
 
 	if relaySvc != nil {
 		runPerms := []string{"run.routes.invoke", "run.services.get"}
-		granted, err := client.TestCloudRunPermissions(ctx, dt.Target.Project, dt.Target.Region, serviceID, runPerms)
+		granted, err := evalCache.testCloudRunPermissions(ctx, client, creds.Path, dt.Target.Project, dt.Target.Region, serviceID, runPerms)
 		if err != nil {
 			missing = append(missing, fmt.Sprintf("Cloud Run testIamPermissions failed: %v", err))
 		} else {
@@ -395,10 +406,8 @@ func runIAMCheck(ctx context.Context, client *gcp.Client, creds *auth.Credential
 		}
 	}
 
-	projPerms := requiredProjectPermissions(dt.Target.Type, creds.IsAuthorizedUser())
-	grantedProj, err := client.TestProjectPermissions(ctx, dt.Target.Project, projPerms)
-	if err != nil {
-		missing = append(missing, fmt.Sprintf("project testIamPermissions failed: %v", err))
+	if projPermsErr != nil {
+		missing = append(missing, fmt.Sprintf("project testIamPermissions failed: %v", projPermsErr))
 	} else {
 		m, f := classifyMissingProjectPermissions(dt.Target.Project, principal.IAMMember, projPerms, grantedProj)
 		missing = append(missing, m...)

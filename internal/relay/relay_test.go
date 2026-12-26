@@ -1241,3 +1241,211 @@ func TestOperationalFixesPSCFallbackDeleteOrderAndReconcileChecks(t *testing.T) 
 		t.Fatalf("expected ReconcileRelay to fail when dt's own endpoint is missing from AllowedTargets, got %v", err)
 	}
 }
+
+func TestPerformanceOptimizationsReconcileWildcardAndRegionCancel(t *testing.T) {
+	t.Parallel()
+
+	// 1. AlloyDB wildcard listing: 3 clusters use ONE `clusters/-/instances` request.
+	var alloyInstListCalls atomic.Int32
+	var alloyWildcardSeen atomic.Bool
+	adbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case strings.Contains(r.URL.Path, "/forwardingRules"):
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/v1/projects/proj-1/instances"):
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/clusters"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"clusters": []gcp.AlloyDBCluster{
+					{Name: "projects/proj-1/locations/us-west1/clusters/c1", Network: "projects/proj-1/global/networks/vpc-1"},
+					{Name: "projects/proj-1/locations/us-west1/clusters/c2", Network: "projects/proj-1/global/networks/vpc-1"},
+					{Name: "projects/proj-1/locations/us-west1/clusters/c3", Network: "projects/proj-1/global/networks/vpc-other"},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/instances"):
+			alloyInstListCalls.Add(1)
+			if strings.Contains(r.URL.Path, "/clusters/-/instances") {
+				alloyWildcardSeen.Store(true)
+			}
+			_ = json.MarshalWrite(w, map[string]any{
+				"instances": []gcp.AlloyDBInstance{
+					{Name: "projects/proj-1/locations/us-west1/clusters/c1/instances/primary", IPAddress: "10.0.1.10"},
+					{Name: "projects/proj-1/locations/us-west1/clusters/c2/instances/primary", IPAddress: "10.0.1.11"},
+					{Name: "projects/proj-1/locations/us-west1/clusters/c3/instances/primary", IPAddress: "10.0.9.99"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer adbSrv.Close()
+
+	adbCreds, _ := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: adbSrv.URL + "/token",
+		Now:      time.Now,
+	})
+	adbClient := gcp.NewClient(adbCreds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{SQLAdmin: adbSrv.URL, AlloyDB: adbSrv.URL, Compute: adbSrv.URL},
+		PollInterval: time.Millisecond,
+	})
+	ep, err := DiscoverVPCEndpoints(context.Background(), adbClient, "proj-1", "12345", "vpc-1", "us-west1", uri.TypeAlloyDB)
+	if err != nil {
+		t.Fatalf("DiscoverVPCEndpoints AlloyDB wildcard failed: %v", err)
+	}
+	if !alloyWildcardSeen.Load() || alloyInstListCalls.Load() != 1 {
+		t.Fatalf("expected 1 AlloyDB clusters/-/instances wildcard call, got calls=%d wildcard=%v", alloyInstListCalls.Load(), alloyWildcardSeen.Load())
+	}
+	if !slices.Equal(ep.AllowedTargets, []string{"10.0.1.10:5433", "10.0.1.11:5433"}) {
+		t.Fatalf("unexpected AlloyDB endpoints: %v", ep.AllowedTargets)
+	}
+
+	// 2. ReconcileRelay fetches the target Cloud Run service ONCE (not 4x) on no-drift reconcile.
+	img := OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	existingSvc := PlanService(ServicePlanInput{
+		Project:        "proj-1",
+		Region:         "us-west1",
+		VPC:            "vpc-1",
+		SubnetName:     "sub-1",
+		Image:          img,
+		CallerAudience: "cid-1",
+		AllowedTargets: []string{"10.0.1.10:3307"},
+	})
+	existingSvc.Name = "projects/proj-1/locations/us-west1/services/" + ServiceName("vpc-1")
+	existingSvc.URI = "https://gcpg-relay-vpc-1.run.app"
+	existingSvc.Etag = "etag-1"
+	existingSvc.TerminalCondition = &gcp.CloudRunCondition{Type: "Ready", State: "CONDITION_SUCCEEDED"}
+	existingSvc.TrafficStatuses = []gcp.CloudRunTrafficTargetStatus{{Type: "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", Percent: 100}}
+
+	fwPlan := PlanFirewalls("proj-1", "vpc-1", []string{"10.0.1.10/32"}, nil)
+	fwByName := map[string]gcp.Firewall{
+		fwPlan.AllowIPv4.Name: *fwPlan.AllowIPv4,
+		fwPlan.DenyIPv4.Name:  fwPlan.DenyIPv4,
+		fwPlan.DenyIPv6.Name:  fwPlan.DenyIPv6,
+	}
+
+	var targetRegionServiceGets atomic.Int32
+	recSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case strings.Contains(r.URL.Path, "/serviceAccounts/"):
+			_ = json.MarshalWrite(w, gcp.ServiceAccount{Email: ServiceAccountEmail("proj-1")})
+		case strings.HasSuffix(r.URL.Path, "/v1/projects/proj-1/locations"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"locations": []map[string]string{{"locationId": "us-west1"}, {"locationId": "us-east1"}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/locations/us-west1/services/"+ServiceName("vpc-1")):
+			targetRegionServiceGets.Add(1)
+			_ = json.MarshalWrite(w, existingSvc)
+		case strings.HasSuffix(r.URL.Path, "/locations/us-east1/services/"+ServiceName("vpc-1")):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"not found"}}`))
+		case strings.Contains(r.URL.Path, "/subnetworks"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"items": []gcp.Subnetwork{{Name: "sub-1", Network: "projects/proj-1/global/networks/vpc-1", IPCidrRange: "10.0.1.0/24", StackType: "IPV4_ONLY"}},
+			})
+		case strings.Contains(r.URL.Path, "/forwardingRules"):
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/v1/projects/proj-1/instances"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"items": []gcp.CloudSQLInstance{{
+					Name:            "sql-1",
+					Region:          "us-west1",
+					DatabaseVersion: "POSTGRES_18",
+					IPAddresses:     []gcp.CloudSQLIPAddress{{Type: "PRIVATE", IPAddress: "10.0.1.10"}},
+					Settings:        gcp.CloudSQLSettings{IPConfiguration: gcp.CloudSQLIPConfig{PrivateNetwork: "projects/proj-1/global/networks/vpc-1"}},
+				}},
+			})
+		case strings.Contains(r.URL.Path, "/clusters"):
+			_ = json.MarshalWrite(w, map[string]any{"clusters": []any{}})
+		case strings.Contains(r.URL.Path, "/global/firewalls/"):
+			name := ExtractServiceShortName(r.URL.Path)
+			if fw, ok := fwByName[name]; ok {
+				_ = json.MarshalWrite(w, fw)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"not found"}}`))
+		case strings.Contains(r.URL.Path, "getEffectiveFirewalls"):
+			_ = json.MarshalWrite(w, gcp.EffectiveFirewallsResponse{})
+		case strings.HasSuffix(r.URL.Path, "/global/networks/vpc-1"):
+			_ = json.MarshalWrite(w, gcp.Network{Name: "vpc-1"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer recSrv.Close()
+
+	recCreds, _ := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid-1","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: recSrv.URL + "/token",
+		Now:      time.Now,
+	})
+	recClient := gcp.NewClient(recCreds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{SQLAdmin: recSrv.URL, AlloyDB: recSrv.URL, Compute: recSrv.URL, CloudRun: recSrv.URL, IAM: recSrv.URL},
+		PollInterval: time.Millisecond,
+	})
+	dt := DiscoveredTarget{
+		Target:     uri.Target{Type: uri.TypeCloudSQL, Project: "proj-1", Region: "us-west1", Instance: "sql-1"},
+		VPC:        "vpc-1",
+		PrivateIPs: []string{"10.0.1.10"},
+	}
+	res, err := ReconcileRelay(context.Background(), recClient, recCreds, dt, CreateOptions{
+		OfficialPinnedImage: img,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileRelay no-drift failed: %v", err)
+	}
+	if res.CreatedService || res.UpdatedService {
+		t.Fatalf("expected no-drift reconcile, got created=%v updated=%v", res.CreatedService, res.UpdatedService)
+	}
+	if got := targetRegionServiceGets.Load(); got != 1 {
+		t.Fatalf("expected 1 GetCloudRunService call for target region during ReconcileRelay, got %d", got)
+	}
+
+	// 3. forEachCloudRunRegion cancels sibling goroutines on first non-location-policy error
+	//    and returns the real root error (not context.Canceled).
+	locs := make([]map[string]string, 30)
+	for i := range locs {
+		locs[i] = map[string]string{"locationId": "region-" + string(rune('a'+i%26)) + string(rune('0'+i/26))}
+	}
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+			return
+		}
+		_ = json.MarshalWrite(w, map[string]any{"locations": locs})
+	}))
+	defer cancelSrv.Close()
+
+	cCreds, _ := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: cancelSrv.URL + "/token",
+		Now:      time.Now,
+	})
+	cClient := gcp.NewClient(cCreds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{CloudRun: cancelSrv.URL},
+		PollInterval: time.Millisecond,
+	})
+
+	sentinel := errors.New("403 permission denied on region")
+	var started atomic.Int32
+	_, err = forEachCloudRunRegion(context.Background(), cClient, "proj-1", "", func(scanCtx context.Context, region string) (string, error) {
+		n := started.Add(1)
+		if n == 1 {
+			return "", sentinel
+		}
+		select {
+		case <-scanCtx.Done():
+			return "", scanCtx.Err()
+		case <-time.After(2 * time.Second):
+			return region, nil
+		}
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error from forEachCloudRunRegion (not context.Canceled), got %v", err)
+	}
+	if got := started.Load(); got >= int32(len(locs)) {
+		t.Fatalf("expected sibling cancellation to skip remaining regions, started %d/%d", got, len(locs))
+	}
+}

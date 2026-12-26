@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/gcp"
@@ -118,43 +119,96 @@ func (c *relayListCmd) Run(rc *runContext) error {
 		return writeEmptyList(rc.app, c.JSON, relayListHeaders(), hint)
 	}
 
-	type scanTuple struct {
+	type scanTask struct {
 		project   string
 		region    string
 		credsPath string
 	}
-	seenTuples := make(map[scanTuple]struct{})
-	seenRelays := make(map[string]struct{})
-	var items []relayListItemJSON
+	seenTuples := make(map[scanTask]struct{})
+	var tasks []scanTask
 
 	for _, inst := range loaded.Config.Instances {
 		parsed, err := uri.Parse(inst.ConnectionURI)
 		if err != nil {
 			return err
 		}
-		key := scanTuple{project: parsed.Project, region: parsed.Region, credsPath: inst.CredentialsPath}
+		key := scanTask{project: parsed.Project, region: parsed.Region, credsPath: inst.CredentialsPath}
 		if _, done := seenTuples[key]; done {
 			continue
 		}
 		seenTuples[key] = struct{}{}
+		tasks = append(tasks, key)
+	}
 
-		creds, err := rc.loadCredentials(inst.CredentialsPath)
-		if err != nil {
-			return err
-		}
-		if !c.JSON {
-			warnCredPermissions(rc.app, creds)
-		}
-		client := rc.newGCPClient(creds)
-		svcs, err := relay.ListManagedRelaysInRegion(rc.ctx, client, parsed.Project, parsed.Region)
-		if err != nil {
-			if gcp.IsServiceDisabled(err) {
-				continue
+	credsCache := newCredCache()
+	var (
+		warnMu       sync.Mutex
+		warnedCreds  = make(map[string]struct{})
+		errOnce      sync.Once
+		firstErr     error
+		wg           sync.WaitGroup
+		sem          = make(chan struct{}, 4)
+		perTaskItems = make([][]relayListItemJSON, len(tasks))
+	)
+	scanCtx, cancelScan := context.WithCancel(rc.ctx)
+	defer cancelScan()
+
+	for i, task := range tasks {
+		wg.Go(func() {
+			select {
+			case <-scanCtx.Done():
+				return
+			case sem <- struct{}{}:
 			}
-			return fmt.Errorf("list relays in %s/%s: %w", parsed.Project, parsed.Region, err)
-		}
-		for _, svc := range svcs {
-			item := toRelayListItem(parsed.Project, parsed.Region, svc)
+			defer func() { <-sem }()
+			if scanCtx.Err() != nil {
+				return
+			}
+
+			creds, err := credsCache.load(rc, task.credsPath)
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancelScan()
+				})
+				return
+			}
+			if !c.JSON {
+				warnMu.Lock()
+				if _, seen := warnedCreds[creds.Path]; !seen {
+					warnedCreds[creds.Path] = struct{}{}
+					warnCredPermissions(rc.app, creds)
+				}
+				warnMu.Unlock()
+			}
+			client := rc.newGCPClient(creds)
+			svcs, err := relay.ListManagedRelaysInRegion(scanCtx, client, task.project, task.region)
+			if err != nil {
+				if gcp.IsServiceDisabled(err) {
+					return
+				}
+				errOnce.Do(func() {
+					firstErr = fmt.Errorf("list relays in %s/%s: %w", task.project, task.region, err)
+					cancelScan()
+				})
+				return
+			}
+			taskItems := make([]relayListItemJSON, 0, len(svcs))
+			for _, svc := range svcs {
+				taskItems = append(taskItems, toRelayListItem(task.project, task.region, svc))
+			}
+			perTaskItems[i] = taskItems
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+
+	seenRelays := make(map[string]struct{})
+	var items []relayListItemJSON
+	for _, taskItems := range perTaskItems {
+		for _, item := range taskItems {
 			dedupKey := item.Project + "/" + item.Region + "/" + item.Service
 			if _, dup := seenRelays[dedupKey]; dup {
 				continue
@@ -741,6 +795,8 @@ func collectSharedRelayWarnings(rc *runContext, tc targetContext, svc gcp.CloudR
 
 	// 1. Inspect other configured instances in local config.yaml in (project, region).
 	if tc.Loaded != nil {
+		credsCache := newCredCache()
+		credsCache.seed(rc, tc.Resolved.CredentialsPath, tc.Creds)
 		for _, inst := range tc.Loaded.Config.Instances {
 			parsed, err := uri.Parse(inst.ConnectionURI)
 			if err != nil {
@@ -756,7 +812,7 @@ func collectSharedRelayWarnings(rc *runContext, tc targetContext, svc gcp.CloudR
 			if parsed.Project != dt.Target.Project || parsed.Region != dt.Target.Region {
 				continue
 			}
-			peerCreds, err := rc.loadCredentials(inst.CredentialsPath)
+			peerCreds, err := credsCache.load(rc, inst.CredentialsPath)
 			if err != nil {
 				warnings = append(warnings, fmt.Sprintf("local config %q (%s): unable to load credentials to verify dependency (%v)", inst.Name, parsed.String(), err))
 				continue

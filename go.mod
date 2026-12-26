@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	cloud.google.com/go/alloydbconn v1.21.0
+	cloud.google.com/go/auth v0.24.7
 	cloud.google.com/go/cloudsqlconn v1.27.3
 	github.com/alecthomas/kong v1.17.0
 	github.com/coder/websocket v1.8.17
@@ -14,7 +15,6 @@ require (
 require (
 	cloud.google.com/go v0.123.0 // indirect
 	cloud.google.com/go/alloydb v1.33.1 // indirect
-	cloud.google.com/go/auth v0.24.7 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/longrunning v1.5.0 // indirect

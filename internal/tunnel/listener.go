@@ -347,6 +347,21 @@ func (t *trackedWriteErr) Write(p []byte) (int, error) {
 	return n, err
 }
 
+const copyBufSize = 32 * 1024
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufSize)
+		return &buf
+	},
+}
+
+func copyWithPooledBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
 func (p *LocalProxy) bridgeLocalAndRemote(ctx context.Context, local *net.TCPConn, greeting []byte, remote net.Conn) {
 	var wg sync.WaitGroup
 	var localDone atomic.Bool
@@ -364,7 +379,7 @@ func (p *LocalProxy) bridgeLocalAndRemote(ctx context.Context, local *net.TCPCon
 	// remote -> local: when the database/tunnel ends or errors, close both immediately.
 	wg.Go(func() {
 		src := &trackedReadErr{r: remote}
-		_, _ = io.Copy(local, src)
+		_, _ = copyWithPooledBuffer(local, src)
 		reportDrop(src.err)
 		_ = local.Close()
 		_ = remote.Close()
@@ -376,7 +391,7 @@ func (p *LocalProxy) bridgeLocalAndRemote(ctx context.Context, local *net.TCPCon
 	wg.Go(func() {
 		src := io.MultiReader(bytes.NewReader(greeting), local)
 		dst := &trackedWriteErr{w: remote}
-		_, err := io.Copy(dst, src)
+		_, err := copyWithPooledBuffer(dst, src)
 		if err != nil {
 			if dst.err != nil {
 				reportDrop(dst.err)

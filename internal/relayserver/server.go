@@ -437,6 +437,21 @@ func (t *readErrTracker) Read(p []byte) (int, error) {
 	return n, err
 }
 
+const copyBufSize = 32 * 1024
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufSize)
+		return &buf
+	},
+}
+
+func copyWithPooledBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
 func bridgeRelayConns(ws *websocket.Conn, wsConn, upstream net.Conn) {
 	defer func() {
 		_ = ws.CloseNow()
@@ -454,7 +469,7 @@ func bridgeRelayConns(ws *websocket.Conn, wsConn, upstream net.Conn) {
 	// (upSrc.err == nil), avoid racing CloseNow against an active WS close frame.
 	wg.Go(func() {
 		upSrc := &readErrTracker{r: upstream}
-		_, err := io.Copy(wsConn, upSrc)
+		_, err := copyWithPooledBuffer(wsConn, upSrc)
 		if !wsReadTooBig.Load() {
 			switch {
 			case err == nil:
@@ -475,7 +490,7 @@ func bridgeRelayConns(ws *websocket.Conn, wsConn, upstream net.Conn) {
 	// oversized frame bytes are drained instead of triggering TCP RST on Linux
 	// (which would discard the StatusMessageTooBig 1009 close frame on the peer).
 	wg.Go(func() {
-		_, err := io.Copy(upstream, wsConn)
+		_, err := copyWithPooledBuffer(upstream, wsConn)
 		if err == nil {
 			if cw, ok := upstream.(closeWriter); ok {
 				_ = cw.CloseWrite()
