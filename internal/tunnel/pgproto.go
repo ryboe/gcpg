@@ -23,8 +23,8 @@ const (
 
 	pgMinStartupLen        uint32 = 8
 	pgMaxStartupLen        uint32 = 10000
-	pgMinCancelRequestLen  uint32 = 12  // 4-byte length + 4-byte code + >=4-byte key (PG <=17 uses 16)
-	pgMaxCancelRequestLen  uint32 = 264 // PG 18+ protocol 3.2 allows variable-length cancel keys up to 256 bytes
+	pgMinCancelRequestLen  uint32 = 16  // 4-byte length + 4-byte code + 4-byte PID + >=4-byte key (PG <=17 uses 16)
+	pgMaxCancelRequestLen  uint32 = 268 // PG 18+ protocol 3.2 allows 4..256-byte cancel keys (12 + 256)
 	maxPreStartupProbes           = 2
 	DefaultGreetingTimeout        = 5 * time.Second
 	errorWriteTimeout             = 2 * time.Second
@@ -49,11 +49,11 @@ func ValidatePostgresGreeting(conn net.Conn, timeout time.Duration) ([8]byte, er
 	return hdr, nil
 }
 
-// ReadPostgresGreeting validates the Postgres v3 greeting and, when expectedUser
-// or startupOpts are configured on a StartupMessage, buffers the full
-// StartupMessage, verifies its "user" parameter matches expectedUser, and
-// injects startupOpts as GUC startup parameters before dialing upstream.
-// CancelRequest messages pass through untouched.
+// ReadPostgresGreeting validates the Postgres v3 greeting and buffers the full
+// CancelRequest (16..268 bytes) under timeout before dialing upstream. When
+// expectedUser or startupOpts are configured on a StartupMessage, it also
+// buffers the full StartupMessage, verifies its "user" parameter matches
+// expectedUser, and injects startupOpts as GUC startup parameters.
 func ReadPostgresGreeting(conn net.Conn, timeout time.Duration, expectedUser string, startupOpts []pgoptions.Pair) ([]byte, error) {
 	if timeout <= 0 {
 		timeout = DefaultGreetingTimeout
@@ -69,13 +69,16 @@ func ReadPostgresGreeting(conn net.Conn, timeout time.Duration, expectedUser str
 	if err != nil {
 		return nil, err
 	}
-	if isCancelRequestHeader(hdr) || (expectedUser == "" && len(startupOpts) == 0) {
+	if isCancelRequestHeader(hdr) {
+		return readFullGreetingPacket(conn, hdr)
+	}
+	if expectedUser == "" && len(startupOpts) == 0 {
 		out := make([]byte, len(hdr))
 		copy(out, hdr[:])
 		return out, nil
 	}
 
-	msg, err := readFullStartupMessage(conn, hdr)
+	msg, err := readFullGreetingPacket(conn, hdr)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +133,7 @@ func readGreetingHeader(conn net.Conn) ([8]byte, error) {
 	}
 }
 
-func readFullStartupMessage(conn net.Conn, hdr [8]byte) ([]byte, error) {
+func readFullGreetingPacket(conn net.Conn, hdr [8]byte) ([]byte, error) {
 	totalLen := int(binary.BigEndian.Uint32(hdr[0:4]))
 	msg := make([]byte, totalLen)
 	copy(msg[:8], hdr[:])
@@ -214,11 +217,13 @@ func parseStartupParams(params []byte) ([]pgoptions.Pair, error) {
 		return nil, errors.New("startup parameter block missing trailing NUL terminator")
 	}
 	var pairs []pgoptions.Pair
+	terminated := false
 	for i := 0; i < len(params); {
 		if params[i] == 0 {
 			if i != len(params)-1 {
 				return nil, errors.New("unexpected trailing bytes after startup parameter terminator")
 			}
+			terminated = true
 			break
 		}
 		keyEnd := bytes.IndexByte(params[i:], 0)
@@ -237,6 +242,9 @@ func parseStartupParams(params []byte) ([]pgoptions.Pair, error) {
 		val := string(params[i : i+valEnd])
 		i += valEnd + 1
 		pairs = append(pairs, pgoptions.Pair{Key: key, Value: val})
+	}
+	if !terminated {
+		return nil, errors.New("startup parameter block missing trailing NUL terminator")
 	}
 	return pairs, nil
 }

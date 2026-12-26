@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,7 +33,11 @@ func run() error {
 		return err
 	}
 
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
 	httpSrv := relayserver.NewHTTPServer(":"+port, srv)
+	httpSrv.BaseContext = func(net.Listener) context.Context { return baseCtx }
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -48,10 +54,26 @@ func run() error {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		httpErr := httpSrv.Shutdown(shutdownCtx)
-		tunnelErr := srv.Shutdown(shutdownCtx)
-		return errors.Join(httpErr, tunnelErr)
+		cancelBase()
+		return shutdownRelay(httpSrv, srv, 5*time.Second)
 	}
+}
+
+func shutdownRelay(httpSrv *http.Server, srv *relayserver.Server, timeout time.Duration) error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var (
+		wg        sync.WaitGroup
+		httpErr   error
+		tunnelErr error
+	)
+	wg.Go(func() {
+		httpErr = httpSrv.Shutdown(shutdownCtx)
+	})
+	wg.Go(func() {
+		tunnelErr = srv.Shutdown(shutdownCtx)
+	})
+	wg.Wait()
+	return errors.Join(httpErr, tunnelErr)
 }

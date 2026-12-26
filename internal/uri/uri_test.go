@@ -31,6 +31,23 @@ func TestParseValidURIs(t *testing.T) {
 	if ad.DefaultPort() != 5433 {
 		t.Fatalf("expected AlloyDB port 5433, got %d", ad.DefaultPort())
 	}
+
+	// Cloud SQL allows instance IDs up to 98 characters (64..98 must succeed; 99 must fail).
+	inst64 := "i" + strings.Repeat("a", 63)
+	inst98 := "i" + strings.Repeat("b", 97)
+	for _, id := range []string{inst64, inst98} {
+		parsed, err := Parse("my-project:us-west1:" + id)
+		if err != nil || parsed.Instance != id {
+			t.Fatalf("expected %d-char Cloud SQL instance ID to parse cleanly, got %+v err=%v", len(id), parsed, err)
+		}
+	}
+	if _, err := Parse("my-project:us-west1:i" + strings.Repeat("c", 98)); err == nil {
+		t.Fatal("expected 99-char Cloud SQL instance ID to be rejected")
+	}
+	// AlloyDB instance IDs remain capped at 63 characters.
+	if _, err := Parse("projects/my-project/locations/us-west1/clusters/c1/instances/" + inst64); err == nil {
+		t.Fatal("expected 64-char AlloyDB instance ID to be rejected")
+	}
 }
 
 func TestParseRejectsInvalidAndLegacy4SegmentURIs(t *testing.T) {

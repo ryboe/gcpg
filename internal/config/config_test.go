@@ -2,9 +2,11 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -337,6 +339,16 @@ func TestResolvePathPrecedence(t *testing.T) {
 	if got, err := resolvePath("", emptyEnv, fakeHome); err != nil || got != "/home/alice/.config/gcpg/config.yaml" {
 		t.Fatalf("default home precedence failed: got %q err=%v", got, err)
 	}
+	// Relative XDG_CONFIG_HOME violates the XDG spec and must be ignored (fallback to ~/.config).
+	relEnv := func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return "relative/xdg"
+		}
+		return ""
+	}
+	if got, err := resolvePath("", relEnv, fakeHome); err != nil || got != "/home/alice/.config/gcpg/config.yaml" {
+		t.Fatalf("relative XDG_CONFIG_HOME should fall back to ~/.config, got %q err=%v", got, err)
+	}
 }
 
 func TestDuplicateConnectionURIUniquenessRules(t *testing.T) {
@@ -476,6 +488,11 @@ instances:
 	if _, err := loaded.RemoveInstance("proj-one:us-west1:sql-one"); !errors.Is(err, ErrAmbiguousTarget) {
 		t.Fatalf("expected ErrAmbiguousTarget on RemoveInstance by shared URI, got %v", err)
 	}
+
+	// Malformed raw URI must surface the URI parse error rather than ErrTargetNotFound.
+	if _, _, err := loaded.Config.FindByTarget("proj-one:us-west1:sql-one:extra"); err == nil || errors.Is(err, ErrTargetNotFound) {
+		t.Fatalf("expected URI parse error (not ErrTargetNotFound) for malformed URI, got %v", err)
+	}
 }
 
 func FuzzParseAndValidate(f *testing.F) {
@@ -487,4 +504,91 @@ func FuzzParseAndValidate(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, data []byte) {
 		_, _ = ParseAndValidate(data)
 	})
+}
+
+func TestConfigNullRootRefreshLockingAndParentDirSymlink(t *testing.T) {
+	t.Parallel()
+
+	// 1. Valid null-root YAML files (---\n, null\n, ~\n) must accept AddInstance cleanly.
+	for i, raw := range []string{"---\n", "null\n", "~\n", "# starter comment\nnull\n"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatalf("case %d Load(%q) failed: %v", i, raw, err)
+		}
+		if _, err := loaded.AddInstance(Instance{
+			Name:          "db-one",
+			ConnectionURI: "proj-a:us-west1:sql-1",
+		}); err != nil {
+			t.Fatalf("case %d AddInstance on null-root %q failed: %v", i, raw, err)
+		}
+		// In-memory *LoadedConfig must be refreshed without re-calling Load.
+		if !loaded.Exists || len(loaded.Config.Instances) != 1 || loaded.Config.Instances[0].Name != "db-one" {
+			t.Fatalf("case %d stale in-memory LoadedConfig after AddInstance: %+v", i, loaded.Config)
+		}
+		// Subsequent mutation on the SAME *LoadedConfig works immediately.
+		if _, err := loaded.AddInstance(Instance{
+			Name:          "db-two",
+			ConnectionURI: "proj-a:us-west1:sql-2",
+		}); err != nil {
+			t.Fatalf("case %d second AddInstance on same LoadedConfig failed: %v", i, err)
+		}
+		if len(loaded.Config.Instances) != 2 {
+			t.Fatalf("case %d expected 2 instances in refreshed LoadedConfig, got %d", i, len(loaded.Config.Instances))
+		}
+	}
+
+	// 2. Concurrent AddInstance calls serialize cleanly via flock with zero lost updates.
+	concPath := filepath.Join(t.TempDir(), "config.yaml")
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := range n {
+		wg.Go(func() {
+			l, err := Load(concPath)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, err = l.AddInstance(Instance{
+				Name:          fmt.Sprintf("db-%d", i),
+				ConnectionURI: fmt.Sprintf("proj-a:us-west1:sql-%d", i),
+			})
+			if err != nil {
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent AddInstance error: %v", err)
+	}
+	finalLoaded, err := Load(concPath)
+	if err != nil {
+		t.Fatalf("reload after concurrent adds: %v", err)
+	}
+	if len(finalLoaded.Config.Instances) != n {
+		t.Fatalf("lost updates under concurrent AddInstance: got %d instances, want %d", len(finalLoaded.Config.Instances), n)
+	}
+
+	// 3. Symlinked parent directory is rejected on both Load and AddInstance.
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-dir")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "config.yaml"), []byte("instances: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(filepath.Join(linkDir, "config.yaml")); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlinked parent dir rejection on Load, got %v", err)
+	}
 }

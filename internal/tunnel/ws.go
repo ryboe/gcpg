@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -177,70 +178,183 @@ func classifyUpgradeError(resp *http.Response, host, port string, dialErr error)
 	if resp.Body != nil {
 		defer resp.Body.Close() //nolint:errcheck // already returning upgrade error; close is transport cleanup
 	}
-	bodyText := readSmallBody(resp.Body)
+	bodyText := summarizeUpgradeBody(resp)
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return fmt.Errorf("relay rejected authentication (HTTP 401): verify OIDC id_token, customAudiences, and run `gcpg status` / `gcpg relay create` (%s)", bodyText)
+		return formatClassifiedUpgradeErr("relay rejected authentication (HTTP 401): verify OIDC id_token, customAudiences, and run `gcpg status` / `gcpg relay create`", bodyText, dialErr)
 	case http.StatusForbidden:
 		if strings.Contains(bodyText, "GCPG_ALLOWED_TARGETS") || strings.Contains(bodyText, "SSRF") {
 			return fmt.Errorf("relay blocked target %s:%s (HTTP 403): %s — run `gcpg relay create` to reconcile GCPG_ALLOWED_TARGETS", host, port, bodyText)
 		}
-		return fmt.Errorf("relay denied access (HTTP 403): ensure caller holds roles/run.invoker on the relay service (%s)", bodyText)
+		return formatClassifiedUpgradeErr("relay denied access (HTTP 403): ensure caller holds roles/run.invoker on the relay service", bodyText, dialErr)
 	case http.StatusBadRequest:
-		return fmt.Errorf("relay rejected target %s:%s (HTTP 400): %s", host, port, bodyText)
+		return formatClassifiedUpgradeErr(fmt.Sprintf("relay rejected target %s:%s (HTTP 400)", host, port), bodyText, dialErr)
 	case http.StatusBadGateway:
-		return fmt.Errorf("relay could not reach database %s:%s (HTTP 502): check database health, PSC forwarding rule, and VPC egress firewall rules (%s)", host, port, bodyText)
+		return formatClassifiedUpgradeErr(fmt.Sprintf("relay could not reach database %s:%s (HTTP 502): check database health, PSC forwarding rule, and VPC egress firewall rules", host, port), bodyText, dialErr)
 	default:
+		if resp.StatusCode < 400 || bodyText == "" {
+			if bodyText != "" && dialErr != nil {
+				return fmt.Errorf("relay upgrade failed with HTTP %d (%s): %w", resp.StatusCode, bodyText, dialErr)
+			}
+			if dialErr != nil {
+				return fmt.Errorf("relay upgrade failed with HTTP %d: %w", resp.StatusCode, dialErr)
+			}
+		}
 		return fmt.Errorf("relay upgrade failed with HTTP %d: %s", resp.StatusCode, bodyText)
 	}
 }
 
-func readSmallBody(r io.Reader) string {
-	if r == nil {
+func formatClassifiedUpgradeErr(prefix, bodyText string, dialErr error) error {
+	if bodyText != "" {
+		return fmt.Errorf("%s (%s)", prefix, bodyText)
+	}
+	if dialErr != nil {
+		return fmt.Errorf("%s: %w", prefix, dialErr)
+	}
+	return errors.New(prefix)
+}
+
+func summarizeUpgradeBody(resp *http.Response) string {
+	if resp == nil || resp.Body == nil {
 		return ""
 	}
-	b, _ := io.ReadAll(io.LimitReader(r, 512))
-	return shellquote.Sanitize(strings.TrimSpace(string(b)))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "" {
+		return ""
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(ct, "text/html") || strings.HasPrefix(lower, "<!doctype") || strings.HasPrefix(lower, "<html") {
+		if title := extractHTMLTitle(trimmed); title != "" {
+			return title
+		}
+		return "HTML error response"
+	}
+	if len(trimmed) > 512 {
+		trimmed = trimmed[:512]
+	}
+	return shellquote.Sanitize(trimmed)
+}
+
+func extractHTMLTitle(html string) string {
+	lower := strings.ToLower(html)
+	start := strings.Index(lower, "<title")
+	if start < 0 {
+		return ""
+	}
+	gt := strings.IndexByte(lower[start:], '>')
+	if gt < 0 {
+		return ""
+	}
+	contentStart := start + gt + 1
+	end := strings.Index(lower[contentStart:], "</title>")
+	if end < 0 {
+		return ""
+	}
+	return shellquote.Sanitize(strings.TrimSpace(html[contentStart : contentStart+end]))
 }
 
 type keepaliveConn struct {
 	net.Conn
-	ws        *websocket.Conn
-	cancel    context.CancelFunc
-	done      chan struct{}
-	closeOnce sync.Once
+	ws           *websocket.Conn
+	cancel       context.CancelFunc
+	done         chan struct{}
+	closeOnce    sync.Once
+	startedAt    time.Time
+	lastActivity atomic.Int64 // monotonic nanoseconds elapsed since startedAt
+	inRead       atomic.Int32
+	inWrite      atomic.Int32
 }
 
 func newKeepaliveConn(conn net.Conn, ws *websocket.Conn, connCtx context.Context, cancel context.CancelFunc, interval, pongTimeout time.Duration) *keepaliveConn {
 	kc := &keepaliveConn{
-		Conn:   conn,
-		ws:     ws,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		Conn:      conn,
+		ws:        ws,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		startedAt: time.Now(),
 	}
 	go kc.pingLoop(connCtx, interval, pongTimeout)
 	return kc
 }
 
+func (k *keepaliveConn) Read(p []byte) (int, error) {
+	k.inRead.Add(1)
+	defer k.inRead.Add(-1)
+	n, err := k.Conn.Read(p)
+	if n > 0 {
+		k.markActivity()
+	}
+	return n, err
+}
+
+func (k *keepaliveConn) Write(p []byte) (int, error) {
+	k.inWrite.Add(1)
+	defer k.inWrite.Add(-1)
+	n, err := k.Conn.Write(p)
+	if n > 0 {
+		k.markActivity()
+	}
+	return n, err
+}
+
+func (k *keepaliveConn) markActivity() {
+	elapsed := time.Since(k.startedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	k.lastActivity.Store(int64(elapsed))
+}
+
+func (k *keepaliveConn) idleDuration() time.Duration {
+	idle := time.Since(k.startedAt) - time.Duration(k.lastActivity.Load())
+	if idle < 0 {
+		return 0
+	}
+	return idle
+}
+
+// canPingNow reports whether a WebSocket Ping can safely observe a Pong.
+// coder/websocket's Conn.Ping requires a concurrent Read to pump control frames;
+// pinging while no Read is active (e.g. psql pager / slow pg_dump backpressure)
+// or while a Write is stalled on DB backpressure would falsely kill healthy sessions.
+func (k *keepaliveConn) canPingNow() bool {
+	return k.inRead.Load() > 0 && k.inWrite.Load() == 0
+}
+
 func (k *keepaliveConn) pingLoop(connCtx context.Context, interval, pongTimeout time.Duration) {
 	defer close(k.done)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-connCtx.Done():
 			return
-		case <-ticker.C:
-			pingCtx, cancelPing := context.WithTimeout(connCtx, pongTimeout)
-			err := k.ws.Ping(pingCtx)
-			cancelPing()
-			if err != nil {
+		case <-timer.C:
+			if remaining := interval - k.idleDuration(); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			if !k.canPingNow() {
+				timer.Reset(interval)
+				continue
+			}
+			if !k.sendPing(connCtx, pongTimeout) {
 				k.forceClose()
 				return
 			}
+			k.markActivity()
+			timer.Reset(interval)
 		}
 	}
+}
+
+func (k *keepaliveConn) sendPing(connCtx context.Context, pongTimeout time.Duration) bool {
+	pingCtx, cancelPing := context.WithTimeout(connCtx, pongTimeout)
+	defer cancelPing()
+	return k.ws.Ping(pingCtx) == nil
 }
 
 func (k *keepaliveConn) forceClose() {
@@ -251,15 +365,19 @@ func (k *keepaliveConn) forceClose() {
 	})
 }
 
-// Close tears down the WebSocket connection and waits for the keepalive
+// Close tears down the WebSocket connection immediately via CloseNow (avoiding
+// 10s synchronous close handshakes on dead links) and waits for the keepalive
 // goroutine to exit cleanly.
 func (k *keepaliveConn) Close() error {
 	var err error
 	k.closeOnce.Do(func() {
 		k.cancel()
-		err = k.Conn.Close()
-		_ = k.ws.CloseNow()
+		err = k.ws.CloseNow()
+		_ = k.Conn.Close()
 	})
 	<-k.done
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
 	return err
 }

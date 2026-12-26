@@ -216,7 +216,7 @@ func (c Config) FindByTarget(target string) (int, Instance, error) {
 	if uri.IsRawURI(target) {
 		parsed, err := uri.Parse(target)
 		if err != nil {
-			return -1, Instance{}, fmt.Errorf("%w: %q", ErrTargetNotFound, target)
+			return -1, Instance{}, err
 		}
 		indices, matches := findAllByCanonicalURI(c, parsed.String())
 		switch len(matches) {

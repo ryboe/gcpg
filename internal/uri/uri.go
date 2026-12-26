@@ -61,9 +61,6 @@ func Parse(raw string) (Target, error) {
 }
 
 func parseCloudSQL(raw string) (Target, error) {
-	if strings.Contains(raw, "/") {
-		return Target{}, fmt.Errorf("invalid Cloud SQL URI %q: must not contain '/'", raw)
-	}
 	parts := strings.Split(raw, ":")
 	if len(parts) == 4 {
 		return Target{}, fmt.Errorf("unsupported legacy 4-segment domain-scoped Cloud SQL URI %q: only standard 3-segment <project>:<region>:<instance> URIs are supported", raw)
@@ -78,7 +75,7 @@ func parseCloudSQL(raw string) (Target, error) {
 	if err := validateResourceSegment("region", region); err != nil {
 		return Target{}, fmt.Errorf("invalid Cloud SQL URI %q: %w", raw, err)
 	}
-	if err := validateResourceSegment("instance", instance); err != nil {
+	if err := validateCloudSQLInstanceID(instance); err != nil {
 		return Target{}, fmt.Errorf("invalid Cloud SQL URI %q: %w", raw, err)
 	}
 	return Target{
@@ -146,6 +143,18 @@ func validateProjectID(project string) error {
 	return nil
 }
 
+const (
+	maxRFC1035SlugLen      = 63
+	maxCloudSQLInstanceLen = 98
+)
+
+func validateCloudSQLInstanceID(value string) error {
+	if !isLowerSlugWithMaxLen(value, maxCloudSQLInstanceLen) {
+		return fmt.Errorf("invalid instance %q: must match lowercase Cloud SQL instance ID (1-%d chars, [a-z0-9-])", value, maxCloudSQLInstanceLen)
+	}
+	return nil
+}
+
 func validateResourceSegment(kind, value string) error {
 	if !isLowerRFC1035Slug(value) {
 		return fmt.Errorf("invalid %s %q: must match lowercase RFC 1035 identifier", kind, value)
@@ -154,7 +163,11 @@ func validateResourceSegment(kind, value string) error {
 }
 
 func isLowerRFC1035Slug(s string) bool {
-	if len(s) == 0 || len(s) > 63 {
+	return isLowerSlugWithMaxLen(s, maxRFC1035SlugLen)
+}
+
+func isLowerSlugWithMaxLen(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
 		return false
 	}
 	if !isLowerAlpha(s[0]) {
