@@ -43,14 +43,14 @@ func runCredentialsCheck(rc *runContext, credCache *statusCredCache, rt config.R
 		}
 	}
 
-	details := []string{fmt.Sprintf("principal=%s (%s)", principal.Email, creds.Type)}
+	details := []string{fmt.Sprintf("principal=%s (%s)", shellquote.Sanitize(principal.Email), creds.Type)}
 	var fixCmds []string
 	if creds.PermissionWarning != "" {
-		details = append(details, "warning: "+creds.PermissionWarning)
+		details = append(details, "warning: "+shellquote.Sanitize(creds.PermissionWarning))
 		fixCmds = append(fixCmds, creds.PermissionFixCmd)
 	}
 	if principal.UsernameWarning != "" {
-		details = append(details, "warning: "+principal.UsernameWarning)
+		details = append(details, "warning: "+shellquote.Sanitize(principal.UsernameWarning))
 	}
 	return creds, principal, statusCheckJSON{
 		Name:        "credentials",
@@ -140,7 +140,7 @@ func runRelayCheck(ctx context.Context, client *gcp.Client, creds *auth.Credenti
 	if err != nil {
 		return nil, relayFetchErrorCheck(dt, serviceID, targetLabel, principal, err)
 	}
-	return &svc, auditRelayService(ctx, client, creds, dt, svc, serviceID, targetLabel)
+	return &svc, auditRelayService(ctx, client, creds, principal, dt, svc, serviceID, targetLabel)
 }
 
 func relayFetchErrorCheck(dt relay.DiscoveredTarget, serviceID, targetLabel string, principal auth.PrincipalInfo, err error) statusCheckJSON {
@@ -150,6 +150,8 @@ func relayFetchErrorCheck(dt relay.DiscoveredTarget, serviceID, targetLabel stri
 		fixes = append(fixes, gcp.EnableAPICommand(dt.Target.Project, "run.googleapis.com"))
 	case gcp.IsNotFound(err):
 		fixes = append(fixes, gcp.RelayCreateCommand(targetLabel))
+	case gcp.IsUserProjectDenied(err):
+		fixes = append(fixes, gcp.GrantProjectRoleCommand(dt.Target.Project, principal.IAMMember, "roles/serviceusage.serviceUsageConsumer"))
 	case gcp.IsPermissionDenied(err):
 		fixes = append(fixes,
 			gcp.GrantCloudRunServiceRoleCommand(dt.Target.Project, dt.Target.Region, serviceID, principal.IAMMember, "roles/run.viewer"),
@@ -164,13 +166,13 @@ func relayFetchErrorCheck(dt relay.DiscoveredTarget, serviceID, targetLabel stri
 	}
 }
 
-func auditRelayService(ctx context.Context, client *gcp.Client, creds *auth.Credentials, dt relay.DiscoveredTarget, svc gcp.CloudRunService, serviceID, targetLabel string) statusCheckJSON {
+func auditRelayService(ctx context.Context, client *gcp.Client, creds *auth.Credentials, principal auth.PrincipalInfo, dt relay.DiscoveredTarget, svc gcp.CloudRunService, serviceID, targetLabel string) statusCheckJSON {
 	reconcileCmd := gcp.RelayCreateCommand(targetLabel)
 	issues, auditNotes, fixes := collectRelayServiceIssues(creds, dt, svc, reconcileCmd)
 
 	if vpcErr := checkRelayVPCInterface(ctx, client, dt, svc); vpcErr != nil {
 		issues = append(issues, vpcErr.Error())
-		fixes = append(fixes, reconcileCmd)
+		fixes = append(fixes, remediationForRelayVPCError(dt.Target.Project, principal.IAMMember, reconcileCmd, vpcErr)...)
 	}
 
 	if len(issues) > 0 {
@@ -206,6 +208,10 @@ func collectRelayServiceIssues(creds *auth.Credentials, dt relay.DiscoveredTarge
 		issues = append(issues, "invokerIamDisabled is true (unauthenticated access forbidden)")
 		fixes = append(fixes, reconcileCmd)
 	}
+	if trafficIssue := relay.AuditServiceTraffic(svc); trafficIssue != "" {
+		issues = append(issues, trafficIssue)
+		fixes = append(fixes, reconcileCmd)
+	}
 	if _, err := auth.ValidateRelayURI(svc.URI); err != nil {
 		issues = append(issues, fmt.Sprintf("invalid service.uri: %v", err))
 	}
@@ -221,7 +227,7 @@ func collectRelayServiceIssues(creds *auth.Credentials, dt relay.DiscoveredTarge
 
 	allowed := relay.ParseServiceAllowedTargets(&svc)
 	if missingEndpoints := findMissingTargetEndpoints(allowed, dt); len(missingEndpoints) > 0 {
-		issues = append(issues, fmt.Sprintf("GCPG_ALLOWED_TARGETS missing %s", strings.Join(missingEndpoints, ", ")))
+		issues = append(issues, fmt.Sprintf("GCPG_ALLOWED_TARGETS missing %s", sanitizeJoin(missingEndpoints, ", ")))
 		fixes = append(fixes, reconcileCmd)
 	}
 
@@ -231,7 +237,7 @@ func collectRelayServiceIssues(creds *auth.Credentials, dt relay.DiscoveredTarge
 		if svc.Template != nil {
 			gotSA = svc.Template.ServiceAccount
 		}
-		issues = append(issues, fmt.Sprintf("template.serviceAccount is %q (expected %q)", gotSA, wantSA))
+		issues = append(issues, fmt.Sprintf("template.serviceAccount is %q (expected %q)", shellquote.Sanitize(gotSA), wantSA))
 		fixes = append(fixes, reconcileCmd)
 	}
 
@@ -240,11 +246,34 @@ func collectRelayServiceIssues(creds *auth.Credentials, dt relay.DiscoveredTarge
 		deployedImage = svc.Template.Containers[0].Image
 	}
 	if err := relay.ValidateDigestPinnedImage(deployedImage); err != nil {
-		issues = append(issues, fmt.Sprintf("container image %q is not digest-pinned", deployedImage))
+		issues = append(issues, fmt.Sprintf("container image %q is not digest-pinned", shellquote.Sanitize(deployedImage)))
 		fixes = append(fixes, reconcileCmd)
 	}
 
 	return issues, auditNotes, fixes
+}
+
+func remediationForRelayVPCError(project, member, reconcileCmd string, err error) []string {
+	if fixes := remediationForComputeAPIError(project, member, err); len(fixes) > 0 {
+		return fixes
+	}
+	return []string{reconcileCmd}
+}
+
+func remediationForComputeAPIError(project, member string, err error) []string {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case gcp.IsUserProjectDenied(err):
+		return []string{gcp.GrantProjectRoleCommand(project, member, "roles/serviceusage.serviceUsageConsumer")}
+	case gcp.IsServiceDisabled(err):
+		return []string{gcp.EnableAPICommand(project, "compute.googleapis.com")}
+	case gcp.IsPermissionDenied(err):
+		return []string{gcp.GrantProjectRoleCommand(project, member, "roles/compute.viewer")}
+	default:
+		return nil
+	}
 }
 
 func checkRelayVPCInterface(ctx context.Context, client *gcp.Client, dt relay.DiscoveredTarget, svc gcp.CloudRunService) error {
@@ -252,7 +281,7 @@ func checkRelayVPCInterface(ctx context.Context, client *gcp.Client, dt relay.Di
 		return fmt.Errorf("missing Direct VPC Egress networkInterfaces configuration")
 	}
 	if svc.Template.VPCAccess.Egress != relay.RelayVPCEgress {
-		return fmt.Errorf("unexpected Direct VPC Egress mode %q (expected %q)", svc.Template.VPCAccess.Egress, relay.RelayVPCEgress)
+		return fmt.Errorf("unexpected Direct VPC Egress mode %q (expected %q)", shellquote.Sanitize(svc.Template.VPCAccess.Egress), relay.RelayVPCEgress)
 	}
 	ni := svc.Template.VPCAccess.NetworkInterfaces[0]
 	if err := verifyRelayNetwork(ni.Network, dt.Target.Project, dt.ProjectNumber, dt.VPC); err != nil {
@@ -262,13 +291,31 @@ func checkRelayVPCInterface(ctx context.Context, client *gcp.Client, dt relay.Di
 	if !slices.Contains(ni.Tags, wantTag) {
 		return fmt.Errorf("relay Direct VPC Egress networkInterface missing required network tag %q (scoped egress firewalls will not apply)", wantTag)
 	}
-	subnetName := relay.ExtractSubnetworkName(ni.Subnetwork)
+	subnetName, err := verifyRelaySubnetwork(ni.Subnetwork, dt.Target.Project, dt.ProjectNumber, dt.Target.Region)
+	if err != nil {
+		return err
+	}
 	subnets, err := client.ListSubnetworks(ctx, dt.Target.Project, dt.Target.Region)
 	if err != nil {
-		return fmt.Errorf("verify relay subnet %q: %w", subnetName, err)
+		return fmt.Errorf("verify relay subnet %q: %w", shellquote.Sanitize(subnetName), err)
 	}
 	_, err = relay.SelectSubnet(subnets, dt.Target.Project, dt.ProjectNumber, dt.VPC, subnetName, dt.UsesInternalIPv6)
 	return err
+}
+
+func verifyRelaySubnetwork(rawSubnetwork, project, projNum, region string) (string, error) {
+	trimmed := strings.TrimSpace(rawSubnetwork)
+	if trimmed == "" {
+		return "", fmt.Errorf("relay Direct VPC Egress networkInterface has empty subnetwork")
+	}
+	if strings.Contains(trimmed, "/") {
+		subName, err := relay.ParseSubnetworkFromSelfLink(trimmed, project, projNum, region)
+		if err != nil {
+			return "", fmt.Errorf("invalid Direct VPC Egress subnetwork %q: %w", shellquote.Sanitize(trimmed), err)
+		}
+		return subName, nil
+	}
+	return trimmed, nil
 }
 
 func verifyRelayNetwork(rawNetwork, project, projNum, wantVPC string) error {
@@ -280,12 +327,12 @@ func verifyRelayNetwork(rawNetwork, project, projNum, wantVPC string) error {
 	if strings.Contains(trimmed, "/") {
 		parsed, err := relay.ParseVPCFromSelfLink(trimmed, project, projNum)
 		if err != nil {
-			return fmt.Errorf("invalid Direct VPC Egress network %q: %w", trimmed, err)
+			return fmt.Errorf("invalid Direct VPC Egress network %q: %w", shellquote.Sanitize(trimmed), err)
 		}
 		gotVPC = parsed
 	}
 	if gotVPC != wantVPC {
-		return fmt.Errorf("unexpected Direct VPC Egress network %q (expected VPC %q)", gotVPC, wantVPC)
+		return fmt.Errorf("unexpected Direct VPC Egress network %q (expected VPC %q)", shellquote.Sanitize(gotVPC), wantVPC)
 	}
 	return nil
 }
@@ -305,11 +352,11 @@ func runFirewallCheck(ctx context.Context, client *gcp.Client, principal auth.Pr
 	audit := relay.AuditFirewalls(ctx, client, dt)
 	if len(audit.Issues) > 0 {
 		var fixes []string
-		if audit.HasRuleIssues() {
+		if audit.HasConfigRuleIssues() {
 			fixes = append(fixes, gcp.RelayCreateCommand(targetLabel))
 		}
-		if gcp.IsPermissionDenied(audit.EffectiveErr) {
-			fixes = append(fixes, gcp.GrantProjectRoleCommand(dt.Target.Project, principal.IAMMember, "roles/compute.viewer"))
+		for _, apiErr := range audit.APIErrors() {
+			fixes = append(fixes, remediationForComputeAPIError(dt.Target.Project, principal.IAMMember, apiErr)...)
 		}
 		return statusCheckJSON{
 			Name:        "firewalls",
@@ -381,7 +428,7 @@ func requiredProjectPermissions(dbType uri.DBType, isUserADC bool) []string {
 	if dbType == uri.TypeCloudSQL {
 		perms = append(perms, "cloudsql.instances.get", "cloudsql.instances.connect", "cloudsql.instances.login")
 	} else {
-		perms = append(perms, "alloydb.instances.get", "alloydb.instances.connect", "alloydb.clusters.get")
+		perms = append(perms, "alloydb.instances.get", "alloydb.instances.connect", "alloydb.clusters.get", "alloydb.users.login")
 	}
 	perms = append(perms, "compute.subnetworks.list", "compute.firewalls.get", "compute.networks.getEffectiveFirewalls")
 	if isUserADC || dbType == uri.TypeAlloyDB {
@@ -401,9 +448,10 @@ func classifyMissingProjectPermissions(project, member string, want, got []strin
 			fixes = append(fixes, gcp.GrantProjectRoleCommand(project, member, "roles/cloudsql.instanceUser"))
 		case strings.HasPrefix(p, "cloudsql."):
 			fixes = append(fixes, gcp.GrantProjectRoleCommand(project, member, "roles/cloudsql.client"))
+		case p == "alloydb.users.login":
+			fixes = append(fixes, gcp.GrantProjectRoleCommand(project, member, "roles/alloydb.databaseUser"))
 		case strings.HasPrefix(p, "alloydb."):
 			fixes = append(fixes, gcp.GrantProjectRoleCommand(project, member, "roles/alloydb.client"))
-			fixes = append(fixes, gcp.GrantProjectRoleCommand(project, member, "roles/alloydb.databaseUser"))
 		case strings.HasPrefix(p, "compute."):
 			fixes = append(fixes, gcp.GrantProjectRoleCommand(project, member, "roles/compute.viewer"))
 		case p == "serviceusage.services.use":
@@ -414,14 +462,11 @@ func classifyMissingProjectPermissions(project, member string, want, got []strin
 }
 
 func remediationForDBError(target uri.Target, principal auth.PrincipalInfo, err error) []string {
+	if gcp.IsUserProjectDenied(err) {
+		return []string{gcp.GrantProjectRoleCommand(target.Project, principal.IAMMember, "roles/serviceusage.serviceUsageConsumer")}
+	}
 	if errors.Is(err, relay.ErrPSCForwardingRuleDiscovery) {
-		if gcp.IsServiceDisabled(err) {
-			return []string{gcp.EnableAPICommand(target.Project, "compute.googleapis.com")}
-		}
-		if gcp.IsPermissionDenied(err) {
-			return []string{gcp.GrantProjectRoleCommand(target.Project, principal.IAMMember, "roles/compute.viewer")}
-		}
-		return nil
+		return remediationForComputeAPIError(target.Project, principal.IAMMember, err)
 	}
 	if gcp.IsServiceDisabled(err) {
 		api := "sqladmin.googleapis.com"

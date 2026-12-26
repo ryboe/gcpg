@@ -63,20 +63,38 @@ func ValidateHumanIDToken(token string, customAudiences []string, now time.Time)
 	if err != nil {
 		return JWTClaims{}, fmt.Errorf("invalid OIDC id_token: %w", err)
 	}
-	if !claims.EmailVerified {
-		return JWTClaims{}, errors.New("OIDC id_token email_verified claim is false or missing")
-	}
-	if !IsUnexpired(claims.Exp, now) {
-		return JWTClaims{}, errors.New("OIDC id_token is expired or within 60s skew window")
-	}
-	if !slices.Contains(customAudiences, claims.Aud) {
-		return JWTClaims{}, fmt.Errorf("%w: %q is not in relay customAudiences %v", ErrAudienceMismatch, claims.Aud, customAudiences)
+	if err := validateHumanIDTokenClaims(claims, customAudiences, now); err != nil {
+		return JWTClaims{}, err
 	}
 	return claims, nil
 }
 
+func isGoogleOIDCIssuer(iss string) bool {
+	return iss == "https://accounts.google.com" || iss == "accounts.google.com"
+}
+
+func validateHumanIDTokenClaims(claims JWTClaims, customAudiences []string, now time.Time) error {
+	if !isGoogleOIDCIssuer(claims.Iss) {
+		return fmt.Errorf("OIDC id_token issuer %q is not Google", claims.Iss)
+	}
+	if !claims.EmailVerified {
+		return errors.New("OIDC id_token email_verified claim is false or missing")
+	}
+	if err := validatePrincipalEmail(claims.Email); err != nil {
+		return fmt.Errorf("OIDC id_token email invalid: %w", err)
+	}
+	if !IsUnexpired(claims.Exp, now) {
+		return errors.New("OIDC id_token is expired or within 60s skew window")
+	}
+	if !slices.Contains(customAudiences, claims.Aud) {
+		return fmt.Errorf("%w: %q is not in relay customAudiences %v", ErrAudienceMismatch, claims.Aud, customAudiences)
+	}
+	return nil
+}
+
 // ValidateServiceAccountIDToken verifies that an exchanged service account OIDC
-// id_token is unexpired beyond the 60s skew buffer and matches serviceURI.
+// id_token is issued by Google, unexpired beyond the 60s skew buffer, and
+// matches serviceURI.
 func ValidateServiceAccountIDToken(token, serviceURI string, now time.Time) (JWTClaims, error) {
 	if token == "" {
 		return JWTClaims{}, errors.New("token exchange did not return an id_token")
@@ -85,13 +103,23 @@ func ValidateServiceAccountIDToken(token, serviceURI string, now time.Time) (JWT
 	if err != nil {
 		return JWTClaims{}, fmt.Errorf("invalid service account id_token: %w", err)
 	}
-	if !IsUnexpired(claims.Exp, now) {
-		return JWTClaims{}, errors.New("service account id_token is expired or within 60s skew window")
-	}
-	if claims.Aud != serviceURI {
-		return JWTClaims{}, fmt.Errorf("service account id_token audience %q does not match %q", claims.Aud, serviceURI)
+	if err := validateServiceAccountIDTokenClaims(claims, serviceURI, now); err != nil {
+		return JWTClaims{}, err
 	}
 	return claims, nil
+}
+
+func validateServiceAccountIDTokenClaims(claims JWTClaims, serviceURI string, now time.Time) error {
+	if !isGoogleOIDCIssuer(claims.Iss) {
+		return fmt.Errorf("service account id_token issuer %q is not Google", claims.Iss)
+	}
+	if !IsUnexpired(claims.Exp, now) {
+		return errors.New("service account id_token is expired or within 60s skew window")
+	}
+	if claims.Aud != serviceURI {
+		return fmt.Errorf("service account id_token audience %q does not match %q", claims.Aud, serviceURI)
+	}
+	return nil
 }
 
 // IsUnexpired reports whether expUnix is strictly after now + IDTokenSkewBuffer.

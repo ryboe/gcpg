@@ -15,6 +15,7 @@ type Subnetwork struct {
 	Region         string `json:"region"`
 	Network        string `json:"network"`
 	IPCidrRange    string `json:"ipCidrRange"`
+	Purpose        string `json:"purpose"`
 	StackType      string `json:"stackType"`
 	IPv6AccessType string `json:"ipv6AccessType"`
 	SelfLink       string `json:"selfLink"`
@@ -31,18 +32,37 @@ type ForwardingRule struct {
 	PSCConnectionStatus string `json:"pscConnectionStatus"`
 }
 
+// Network represents a Compute Engine global VPC network resource.
+type Network struct {
+	Name                                  string `json:"name"`
+	SelfLink                              string `json:"selfLink"`
+	NetworkFirewallPolicyEnforcementOrder string `json:"networkFirewallPolicyEnforcementOrder"`
+}
+
 // Firewall represents a Compute Engine VPC firewall rule.
 type Firewall struct {
-	Name              string         `json:"name,omitzero"`
-	Network           string         `json:"network,omitzero"`
-	Direction         string         `json:"direction,omitzero"`
-	Priority          int            `json:"priority"`
-	Description       string         `json:"description,omitzero"`
-	TargetTags        []string       `json:"targetTags,omitzero"`
-	DestinationRanges []string       `json:"destinationRanges,omitzero"`
-	Allowed           []FirewallRule `json:"allowed,omitzero"`
-	Denied            []FirewallRule `json:"denied,omitzero"`
-	Disabled          bool           `json:"disabled"`
+	Name                  string         `json:"name,omitzero"`
+	Network               string         `json:"network,omitzero"`
+	Direction             string         `json:"direction,omitzero"`
+	Priority              int            `json:"priority"`
+	Description           string         `json:"description,omitzero"`
+	TargetTags            []string       `json:"targetTags,omitzero"`
+	TargetServiceAccounts []string       `json:"targetServiceAccounts,omitzero"`
+	DestinationRanges     []string       `json:"destinationRanges,omitzero"`
+	Allowed               []FirewallRule `json:"allowed,omitzero"`
+	Denied                []FirewallRule `json:"denied,omitzero"`
+	Disabled              bool           `json:"disabled"`
+}
+
+type firewallClearTargetSAPatch struct {
+	Priority              int            `json:"priority"`
+	Description           string         `json:"description,omitzero"`
+	TargetTags            []string       `json:"targetTags,omitzero"`
+	TargetServiceAccounts any            `json:"targetServiceAccounts"`
+	DestinationRanges     []string       `json:"destinationRanges,omitzero"`
+	Allowed               []FirewallRule `json:"allowed,omitzero"`
+	Denied                []FirewallRule `json:"denied,omitzero"`
+	Disabled              bool           `json:"disabled"`
 }
 
 // FirewallRule represents one allowed or denied protocol/ports entry.
@@ -74,12 +94,13 @@ type FirewallPolicySecureTag struct {
 }
 
 type EffectiveFirewallPolicyRule struct {
-	Priority         int                       `json:"priority"`
-	Direction        string                    `json:"direction"`
-	Action           string                    `json:"action"`
-	Description      string                    `json:"description"`
-	Disabled         bool                      `json:"disabled"`
-	TargetSecureTags []FirewallPolicySecureTag `json:"targetSecureTags"`
+	Priority              int                       `json:"priority"`
+	Direction             string                    `json:"direction"`
+	Action                string                    `json:"action"`
+	Description           string                    `json:"description"`
+	Disabled              bool                      `json:"disabled"`
+	TargetSecureTags      []FirewallPolicySecureTag `json:"targetSecureTags"`
+	TargetServiceAccounts []string                  `json:"targetServiceAccounts"`
 }
 
 type computeOperation struct {
@@ -144,11 +165,26 @@ func (c *Client) CreateFirewall(ctx context.Context, project string, fw Firewall
 }
 
 // PatchFirewall updates a VPC firewall rule and waits for its global operation.
-func (c *Client) PatchFirewall(ctx context.Context, project, name string, fw Firewall) error {
+// When clearTargetServiceAccounts is true, the JSON Merge Patch payload sends
+// `"targetServiceAccounts": null` so Compute Engine allows setting targetTags.
+func (c *Client) PatchFirewall(ctx context.Context, project, name string, fw Firewall, clearTargetServiceAccounts bool) error {
 	endpoint := fmt.Sprintf("%s/compute/v1/projects/%s/global/firewalls/%s",
 		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(name))
+	var body any = fw
+	if clearTargetServiceAccounts {
+		body = firewallClearTargetSAPatch{
+			Priority:              fw.Priority,
+			Description:           fw.Description,
+			TargetTags:            fw.TargetTags,
+			TargetServiceAccounts: nil,
+			DestinationRanges:     fw.DestinationRanges,
+			Allowed:               fw.Allowed,
+			Denied:                fw.Denied,
+			Disabled:              fw.Disabled,
+		}
+	}
 	var op computeOperation
-	if err := c.doJSON(ctx, http.MethodPatch, endpoint, project, fw, &op); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, endpoint, project, body, &op); err != nil {
 		return err
 	}
 	return c.waitGlobalComputeOp(ctx, project, op)
@@ -165,10 +201,36 @@ func (c *Client) DeleteFirewall(ctx context.Context, project, name string) error
 	return c.waitGlobalComputeOp(ctx, project, op)
 }
 
-// GetEffectiveFirewalls fetches effective VPC and hierarchical firewall rules.
+// GetNetwork fetches a Compute Engine VPC network resource (used to read
+// networkFirewallPolicyEnforcementOrder).
+func (c *Client) GetNetwork(ctx context.Context, project, network string) (Network, error) {
+	endpoint := fmt.Sprintf("%s/compute/v1/projects/%s/global/networks/%s",
+		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(network))
+	var out Network
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, project, nil, &out); err != nil {
+		return Network{}, err
+	}
+	return out, nil
+}
+
+// GetEffectiveFirewalls fetches effective VPC and global/hierarchical firewall rules.
 func (c *Client) GetEffectiveFirewalls(ctx context.Context, project, network string) (EffectiveFirewallsResponse, error) {
 	endpoint := fmt.Sprintf("%s/compute/v1/projects/%s/global/networks/%s/getEffectiveFirewalls",
 		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(network))
+	var out EffectiveFirewallsResponse
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, project, nil, &out); err != nil {
+		return EffectiveFirewallsResponse{}, err
+	}
+	return out, nil
+}
+
+// GetRegionalEffectiveFirewalls fetches regional network firewall policies
+// effective on (project, region, network).
+func (c *Client) GetRegionalEffectiveFirewalls(ctx context.Context, project, region, network string) (EffectiveFirewallsResponse, error) {
+	base := fmt.Sprintf("%s/compute/v1/projects/%s/regions/%s/firewallPolicies/getEffectiveFirewalls",
+		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(region))
+	networkRef := fmt.Sprintf("projects/%s/global/networks/%s", project, network)
+	endpoint := appendQuery(base, url.Values{"network": {networkRef}})
 	var out EffectiveFirewallsResponse
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, project, nil, &out); err != nil {
 		return EffectiveFirewallsResponse{}, err

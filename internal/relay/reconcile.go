@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/gcp"
@@ -15,6 +16,15 @@ const (
 	maxETagRetries          = 3
 	regionFanoutConcurrency = 8
 )
+
+// saPropagationBackoff controls retry delays when Cloud Run transiently rejects
+// a freshly created gcpg-relay runtime service account during IAM propagation.
+var saPropagationBackoff = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	6 * time.Second,
+	8 * time.Second,
+}
 
 // CreateOptions configures `gcpg relay create`.
 type CreateOptions struct {
@@ -40,27 +50,55 @@ type CreateResult struct {
 // EnsureRuntimeServiceAccount idempotently creates gcpg-relay@<project>.iam.gserviceaccount.com
 // with zero IAM roles attached.
 func EnsureRuntimeServiceAccount(ctx context.Context, client *gcp.Client, project string) (string, error) {
-	email := ServiceAccountEmail(project)
+	email, _, err := ensureRuntimeServiceAccount(ctx, client, project)
+	return email, err
+}
+
+func ensureRuntimeServiceAccount(ctx context.Context, client *gcp.Client, project string) (email string, created bool, err error) {
+	email = ServiceAccountEmail(project)
 	sa, err := client.GetServiceAccount(ctx, project, email)
 	if err == nil {
 		if sa.Disabled {
-			return "", fmt.Errorf("relay runtime service account %s is disabled; re-enable it with:\n  %s",
-				email, gcp.EnableServiceAccountCommand(project, email))
+			return "", false, disabledRuntimeSAError(project, email)
 		}
-		return email, nil
+		return email, false, nil
 	}
 	if !gcp.IsNotFound(err) {
-		return "", fmt.Errorf("check relay runtime service account %s: %w", email, err)
+		return "", false, fmt.Errorf("check relay runtime service account %s: %w", email, err)
 	}
 	_, createErr := client.CreateServiceAccount(
 		ctx, project, RelayServiceAccountID,
 		"gcpg Cloud Run Relay (zero-role)",
 		"Dedicated zero-privilege runtime service account managed by gcpg.",
 	)
-	if createErr != nil && !gcp.IsConflict(createErr) {
-		return "", fmt.Errorf("create relay runtime service account %s: %w", email, createErr)
+	if createErr == nil {
+		return email, true, nil
 	}
-	return email, nil
+	if !gcp.IsConflict(createErr) {
+		return "", false, fmt.Errorf("create relay runtime service account %s: %w", email, createErr)
+	}
+
+	// Re-read after 409 to distinguish a concurrent create race from a 30-day
+	// soft-deleted service account collision (and still enforce sa.Disabled).
+	sa, getErr := client.GetServiceAccount(ctx, project, email)
+	if getErr != nil {
+		if gcp.IsNotFound(getErr) {
+			return "", false, fmt.Errorf(
+				"relay runtime service account %s returned 409 CONFLICT on create but 404 NOT_FOUND on get (likely soft-deleted within the last 30 days); restore it with `gcloud beta iam service-accounts undelete <UNIQUE_ID> --project=%s` or wait for purge",
+				email, project,
+			)
+		}
+		return "", false, fmt.Errorf("re-check relay runtime service account %s after conflict: %w", email, getErr)
+	}
+	if sa.Disabled {
+		return "", false, disabledRuntimeSAError(project, email)
+	}
+	return email, false, nil
+}
+
+func disabledRuntimeSAError(project, email string) error {
+	return fmt.Errorf("relay runtime service account %s is disabled; re-enable it with:\n  %s",
+		email, gcp.EnableServiceAccountCommand(project, email))
 }
 
 // IsManagedRelayService reports whether svc carries the managed-by=gcpg label.
@@ -107,7 +145,8 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 		return CreateResult{}, err
 	}
 
-	if _, err := EnsureRuntimeServiceAccount(ctx, client, dt.Target.Project); err != nil {
+	_, createdSA, err := ensureRuntimeServiceAccount(ctx, client, dt.Target.Project)
+	if err != nil {
 		return CreateResult{}, err
 	}
 
@@ -140,6 +179,7 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 		ExplicitImage:  opts.ExplicitImage,
 		OfficialPinned: officialPinned,
 		OfficialRepo:   officialRepo,
+		CreatedSA:      createdSA,
 	})
 	if err != nil {
 		return CreateResult{}, err
@@ -205,13 +245,17 @@ type serviceReconcileParams struct {
 	ExplicitImage  string
 	OfficialPinned string
 	OfficialRepo   string
+	CreatedSA      bool
 }
 
 func reconcileCloudRunService(ctx context.Context, client *gcp.Client, p serviceReconcileParams) (svc gcp.CloudRunService, created, updated bool, imageNotice string, err error) {
 	project := p.Target.Target.Project
 	region := p.Target.Target.Region
+	saEmail := ServiceAccountEmail(project)
+	saRetries := 0
+	etagAttempts := 0
 
-	for attempt := range maxETagRetries {
+	for etagAttempts < maxETagRetries {
 		existing, getErr := client.GetCloudRunService(ctx, project, region, p.ServiceID)
 		var existingPtr *gcp.CloudRunService
 		existingImage := ""
@@ -246,30 +290,70 @@ func reconcileCloudRunService(ctx context.Context, client *gcp.Client, p service
 
 		if existingPtr == nil {
 			out, createErr := client.CreateCloudRunService(ctx, project, region, p.ServiceID, desired)
-			if createErr != nil {
-				if gcp.IsConflict(createErr) && attempt+1 < maxETagRetries {
-					continue
-				}
-				return gcp.CloudRunService{}, false, false, "", fmt.Errorf("create Cloud Run relay %s: %w", p.ServiceID, createErr)
+			if createErr == nil {
+				return out, true, false, imgRes.Notice, nil
 			}
-			return out, true, false, imgRes.Notice, nil
+			if p.CreatedSA && saRetries < len(saPropagationBackoff) && isServiceAccountPropagationError(createErr, saEmail) {
+				if err := sleepRelayContext(ctx, saPropagationBackoff[saRetries]); err != nil {
+					return gcp.CloudRunService{}, false, false, "", fmt.Errorf("create Cloud Run relay %s: %w", p.ServiceID, err)
+				}
+				saRetries++
+				continue
+			}
+			if gcp.IsConflict(createErr) && etagAttempts+1 < maxETagRetries {
+				etagAttempts++
+				continue
+			}
+			return gcp.CloudRunService{}, false, false, "", fmt.Errorf("create Cloud Run relay %s: %w", p.ServiceID, createErr)
 		}
 
-		mask := DiffServiceUpdateMask(existing, desired)
+		mask := DiffServiceUpdateMask(existing, desired, p.Target.ProjectNumber)
 		if len(mask) == 0 {
 			return existing, false, false, imgRes.Notice, nil
 		}
 		patchBody := buildMaskedServicePatch(desired, mask, existing.Etag)
 		out, patchErr := client.PatchCloudRunService(ctx, project, region, p.ServiceID, patchBody, mask)
-		if patchErr != nil {
-			if gcp.IsConflict(patchErr) && attempt+1 < maxETagRetries {
-				continue
-			}
-			return gcp.CloudRunService{}, false, false, "", fmt.Errorf("update Cloud Run relay %s: %w", p.ServiceID, patchErr)
+		if patchErr == nil {
+			return out, false, true, imgRes.Notice, nil
 		}
-		return out, false, true, imgRes.Notice, nil
+		if p.CreatedSA && saRetries < len(saPropagationBackoff) && isServiceAccountPropagationError(patchErr, saEmail) {
+			if err := sleepRelayContext(ctx, saPropagationBackoff[saRetries]); err != nil {
+				return gcp.CloudRunService{}, false, false, "", fmt.Errorf("update Cloud Run relay %s: %w", p.ServiceID, err)
+			}
+			saRetries++
+			continue
+		}
+		if gcp.IsConflict(patchErr) && etagAttempts+1 < maxETagRetries {
+			etagAttempts++
+			continue
+		}
+		return gcp.CloudRunService{}, false, false, "", fmt.Errorf("update Cloud Run relay %s: %w", p.ServiceID, patchErr)
 	}
 	return gcp.CloudRunService{}, false, false, "", fmt.Errorf("exceeded retry limit updating Cloud Run relay %s due to concurrent modifications", p.ServiceID)
+}
+
+func isServiceAccountPropagationError(err error, saEmail string) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "actas") {
+		return false
+	}
+	mentionsSA := strings.Contains(lower, "service account") || (saEmail != "" && strings.Contains(lower, strings.ToLower(saEmail)))
+	mentionsMissing := strings.Contains(lower, "does not exist") || strings.Contains(lower, "not found") || strings.Contains(lower, "invalid service account")
+	return mentionsSA && mentionsMissing
+}
+
+func sleepRelayContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func buildMaskedServicePatch(desired gcp.CloudRunService, mask []string, etag string) gcp.CloudRunService {
@@ -285,6 +369,8 @@ func buildMaskedServicePatch(desired gcp.CloudRunService, mask []string, etag st
 			patch.Ingress = desired.Ingress
 		case "customAudiences":
 			patch.CustomAudiences = desired.CustomAudiences
+		case "traffic":
+			patch.Traffic = desired.Traffic
 		case "template":
 			patch.Template = desired.Template
 		}
@@ -507,7 +593,7 @@ func reconcileRequiredRule(ctx context.Context, client *gcp.Client, project, pro
 	if FirewallMatches(existing, desired, project, projNum, vpc) {
 		return nil
 	}
-	if err := client.PatchFirewall(ctx, project, desired.Name, buildFirewallPatch(desired)); err != nil {
+	if err := client.PatchFirewall(ctx, project, desired.Name, buildFirewallPatch(desired), len(existing.TargetServiceAccounts) > 0); err != nil {
 		return fmt.Errorf("patch firewall %s: %w", desired.Name, err)
 	}
 	return nil
@@ -651,7 +737,7 @@ func DiscoverActiveRelayRegionsForVPC(ctx context.Context, client *gcp.Client, p
 			}
 			return "", fmt.Errorf("check relay %s in %s: %w", wantSvc, region, getErr)
 		}
-		if svc.Labels[ManagedByLabelKey] == ManagedByLabelValue {
+		if IsManagedRelayService(svc) {
 			return region, nil
 		}
 		return "", nil
@@ -695,7 +781,7 @@ func ListManagedRelaysInRegion(ctx context.Context, client *gcp.Client, project,
 	var out []gcp.CloudRunService
 	for _, svc := range services {
 		short := ExtractServiceShortName(svc.Name)
-		if strings.HasPrefix(short, ServiceNamePrefix) && svc.Labels[ManagedByLabelKey] == ManagedByLabelValue {
+		if strings.HasPrefix(short, ServiceNamePrefix) && IsManagedRelayService(svc) {
 			out = append(out, svc)
 		}
 	}

@@ -31,16 +31,8 @@ type AlloyDBInstance struct {
 }
 
 type AlloyDBPSCInstanceConfig struct {
-	ServiceAttachmentLink string                    `json:"serviceAttachmentLink"`
-	PSCDNSName            string                    `json:"pscDnsName"`
-	PSCAutoConnections    []AlloyDBPSCAutoConnEntry `json:"pscAutoConnections"`
-}
-
-type AlloyDBPSCAutoConnEntry struct {
-	ConsumerNetwork string `json:"consumerNetwork"`
-	ConsumerProject string `json:"consumerProject"`
-	IPAddress       string `json:"ipAddress"`
-	Status          string `json:"status"`
+	ServiceAttachmentLink string `json:"serviceAttachmentLink"`
+	PSCDNSName            string `json:"pscDnsName"`
 }
 
 type AlloyDBPSCInstanceInfo struct {

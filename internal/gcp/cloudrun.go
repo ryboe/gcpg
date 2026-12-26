@@ -14,17 +14,34 @@ import (
 // NOTE: InvokerIamDisabled and MinInstanceCount deliberately avoid omitzero on
 // PATCH payloads so reconciling true->false or >0->0 always serializes cleanly.
 type CloudRunService struct {
-	Name               string              `json:"name,omitzero"`
-	Labels             map[string]string   `json:"labels,omitzero"`
-	Ingress            string              `json:"ingress,omitzero"`
-	InvokerIAMDisabled bool                `json:"invokerIamDisabled"`
-	CustomAudiences    []string            `json:"customAudiences,omitzero"`
-	Template           *CloudRunRevision   `json:"template,omitzero"`
-	URI                string              `json:"uri,omitzero"`
-	Etag               string              `json:"etag,omitzero"`
-	Reconciling        bool                `json:"reconciling,omitzero"`
-	TerminalCondition  *CloudRunCondition  `json:"terminalCondition,omitzero"`
-	Conditions         []CloudRunCondition `json:"conditions,omitzero"`
+	Name               string                        `json:"name,omitzero"`
+	Labels             map[string]string             `json:"labels,omitzero"`
+	Ingress            string                        `json:"ingress,omitzero"`
+	InvokerIAMDisabled bool                          `json:"invokerIamDisabled"`
+	CustomAudiences    []string                      `json:"customAudiences,omitzero"`
+	Template           *CloudRunRevision             `json:"template,omitzero"`
+	Traffic            []CloudRunTrafficTarget       `json:"traffic,omitzero"`
+	TrafficStatuses    []CloudRunTrafficTargetStatus `json:"trafficStatuses,omitzero"`
+	URI                string                        `json:"uri,omitzero"`
+	Etag               string                        `json:"etag,omitzero"`
+	Reconciling        bool                          `json:"reconciling,omitzero"`
+	TerminalCondition  *CloudRunCondition            `json:"terminalCondition,omitzero"`
+	Conditions         []CloudRunCondition           `json:"conditions,omitzero"`
+}
+
+type CloudRunTrafficTarget struct {
+	Type     string `json:"type,omitzero"`
+	Revision string `json:"revision,omitzero"`
+	Percent  int    `json:"percent,omitzero"`
+	Tag      string `json:"tag,omitzero"`
+}
+
+type CloudRunTrafficTargetStatus struct {
+	Type     string `json:"type,omitzero"`
+	Revision string `json:"revision,omitzero"`
+	Percent  int    `json:"percent,omitzero"`
+	Tag      string `json:"tag,omitzero"`
+	URI      string `json:"uri,omitzero"`
 }
 
 type CloudRunRevision struct {
@@ -54,14 +71,17 @@ type CloudRunNetworkInterface struct {
 
 type CloudRunContainer struct {
 	Image        string             `json:"image,omitzero"`
+	Command      []string           `json:"command,omitzero"`
+	Args         []string           `json:"args,omitzero"`
 	Env          []CloudRunEnvVar   `json:"env,omitzero"`
 	Resources    *CloudRunResources `json:"resources,omitzero"`
 	StartupProbe *CloudRunProbe     `json:"startupProbe,omitzero"`
 }
 
 type CloudRunEnvVar struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
+	Name        string         `json:"name"`
+	Value       string         `json:"value"`
+	ValueSource map[string]any `json:"valueSource,omitzero"`
 }
 
 type CloudRunResources struct {

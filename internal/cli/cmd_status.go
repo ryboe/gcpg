@@ -7,6 +7,7 @@ import (
 
 	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/config"
+	"github.com/ryboe/gcpg/internal/shellquote"
 )
 
 type statusCmd struct {
@@ -229,7 +230,14 @@ func renderStatusHuman(app *App, results []statusResultJSON) error {
 		if modeCell == "" {
 			modeCell = "-"
 		}
-		rows = append(rows, []string{label, r.Type, vpcCell, modeCell, readyStr, summarizeChecks(r.Checks)})
+		rows = append(rows, []string{
+			shellquote.Sanitize(label),
+			shellquote.Sanitize(r.Type),
+			shellquote.Sanitize(vpcCell),
+			shellquote.Sanitize(modeCell),
+			readyStr,
+			shellquote.Sanitize(summarizeChecks(r.Checks)),
+		})
 
 		for _, chk := range r.Checks {
 			for _, cmd := range chk.FixCommands {
@@ -244,8 +252,8 @@ func renderStatusHuman(app *App, results []statusResultJSON) error {
 	if len(fixes) > 0 {
 		_, _ = fmt.Fprintf(w, "\n%s\n", app.formatBold(w, "Suggested fix commands:"))
 		for _, fx := range fixes {
-			tag := app.formatDim(w, fmt.Sprintf("[%s/%s]", fx.label, fx.check))
-			_, _ = fmt.Fprintf(w, "  %s %s\n", tag, fx.cmd)
+			tag := app.formatDim(w, fmt.Sprintf("[%s/%s]", shellquote.Sanitize(fx.label), shellquote.Sanitize(fx.check)))
+			_, _ = fmt.Fprintf(w, "  %s %s\n", tag, shellquote.Sanitize(fx.cmd))
 		}
 		if hasDatabaseFlagsFix(fixes) {
 			warn := app.formatWarning(w, "Warning: --database-flags restarts the database instance (and Cloud SQL read replicas) and replaces all flags with this snapshot; update via Terraform/IaC if managed there.")

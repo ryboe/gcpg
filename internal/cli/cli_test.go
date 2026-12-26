@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,10 +52,13 @@ type fakeGCPState struct {
 	runServices       map[string]gcp.CloudRunService // key: region+"/"+serviceID
 	firewalls         map[string]gcp.Firewall
 	effectiveFW       gcp.EffectiveFirewallsResponse
-	effectiveFWErr      bool
-	forwardingRulesDeny bool
-	runGetForbidden     bool
-	nilTerminalOnce   bool
+	effectiveFWErr       bool
+	forwardingRulesDeny  bool
+	runGetForbidden      bool
+	sqlUserProjectDenied bool
+	firewallGetForbidden bool
+	subnetListForbidden  bool
+	nilTerminalOnce      bool
 	runPerms          []string
 	projPerms         []string
 
@@ -122,6 +126,7 @@ func (st *fakeGCPState) handleToken(w http.ResponseWriter, _ *http.Request) {
 	if !omitID {
 		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 		claimsBytes, _ := json.Marshal(auth.JWTClaims{
+			Iss:           "https://accounts.google.com",
 			Email:         "dev@example.com",
 			EmailVerified: true,
 			Aud:           "caller-client-id",
@@ -182,6 +187,10 @@ func (st *fakeGCPState) handleSQLAdmin(w http.ResponseWriter, _ *http.Request, p
 	}
 	if st.sqlDisabled {
 		writeGCPError(w, 403, "SERVICE_DISABLED", "sqladmin.googleapis.com has not been used in project")
+		return true
+	}
+	if st.sqlUserProjectDenied {
+		writeGCPError(w, 403, "USER_PROJECT_DENIED", "Caller does not have required permission to use project proj-a.")
 		return true
 	}
 	if path == prefix {
@@ -281,6 +290,10 @@ func (st *fakeGCPState) handleIAM(w http.ResponseWriter, r *http.Request, path s
 func (st *fakeGCPState) handleCompute(w http.ResponseWriter, r *http.Request, path string) bool {
 	switch {
 	case strings.Contains(path, "/subnetworks"):
+		if st.subnetListForbidden {
+			writeGCPError(w, 403, "PERMISSION_DENIED", "compute.subnetworks.list denied")
+			return true
+		}
 		_ = json.MarshalWrite(w, map[string]any{"items": st.subnets})
 		return true
 	case strings.Contains(path, "/forwardingRules"):
@@ -330,6 +343,10 @@ func (st *fakeGCPState) handleCompute(w http.ResponseWriter, r *http.Request, pa
 	name := strings.TrimPrefix(path, fwPrefix+"/")
 	switch r.Method {
 	case http.MethodGet:
+		if st.firewallGetForbidden {
+			writeGCPError(w, 403, "PERMISSION_DENIED", "compute.firewalls.get denied")
+			return true
+		}
 		if fw, ok := st.firewalls[name]; ok {
 			_ = json.MarshalWrite(w, fw)
 			return true
@@ -477,6 +494,9 @@ func (st *fakeGCPState) handleCloudRunService(w http.ResponseWriter, r *http.Req
 				cur.InvokerIAMDisabled = patch.InvokerIAMDisabled
 			case "customAudiences":
 				cur.CustomAudiences = patch.CustomAudiences
+			case "traffic":
+				cur.Traffic = patch.Traffic
+				cur.TrafficStatuses = nil
 			case "template":
 				cur.Template = patch.Template
 			}
@@ -853,7 +873,7 @@ func TestRelayLifecycleStatusJSONAndSharedRemovalSafety(t *testing.T) {
 		runPerms:          []string{"run.routes.invoke", "run.services.get"},
 		projPerms: []string{
 			"cloudsql.instances.get", "cloudsql.instances.connect", "cloudsql.instances.login",
-			"alloydb.instances.get", "alloydb.instances.connect", "alloydb.clusters.get",
+			"alloydb.instances.get", "alloydb.instances.connect", "alloydb.clusters.get", "alloydb.users.login",
 			"compute.subnetworks.list", "compute.firewalls.get", "compute.networks.getEffectiveFirewalls",
 			"serviceusage.services.use",
 		},
@@ -1559,7 +1579,7 @@ func TestConnectGuardsPGEnvSanitizationAndDirectExec(t *testing.T) {
 
 	// Verify runChildClient executes directly (no shell expansion) and propagates exit code & SIG_DFL for SIGINT.
 	var stdout, stderr bytes.Buffer
-	code, err := runChildClient(context.Background(), "/bin/sh", []string{"-c", "echo \"$1\"; exit 42", "--", "$(echo NO_EXPAND)"}, env, strings.NewReader(""), &stdout, &stderr)
+	code, err := runChildClient(context.Background(), "/bin/sh", []string{"-c", "echo \"$1\"; exit 42", "--", "$(echo NO_EXPAND)"}, env, strings.NewReader(""), &stdout, &stderr, false)
 	if err != nil || code != 42 {
 		t.Fatalf("expected exit 42, got code=%d err=%v", code, err)
 	}
@@ -2187,10 +2207,11 @@ func TestWarningColorFormattingAcrossCommands(t *testing.T) {
 		CustomAudiences:   []string{"extra-aud"},
 		AllowedTargets:    []string{"10.0.1.2:3307"},
 		InvokerIAMEnabled: false,
+		TrafficLatest:     true,
 		Firewalls: []relayFirewallStatusJSON{
-			{Name: "gcpg-allow-db-egress-vpc-main", Status: "OK", Detail: "prio=100"},
+			{Name: "gcpg-allow-db-egress-v4-vpc-main", Status: "OK", Detail: "prio=100"},
 			{Name: "gcpg-allow-db-egress-v6-vpc-main", Status: "ABSENT", Detail: "not present"},
-			{Name: "gcpg-deny-all-egress-vpc-main", Status: "MISSING", Detail: "not present"},
+			{Name: "gcpg-deny-all-egress-v4-vpc-main", Status: "MISSING", Detail: "not present"},
 		},
 		ShadowingRules: []string{`vpc firewall "evil" (priority 50, action allow)`},
 	}
@@ -2639,5 +2660,280 @@ func TestRelayDestroyMultiRegionIdempotentAndPartialRecovery(t *testing.T) {
 	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "west-sql"}); code != 0 ||
 		!strings.Contains(out.String(), "already converged for remaining regions (us-east1)") {
 		t.Fatalf("expected converged multi-region absent-relay no-op, code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestStatusAlloyDBLoginPermissionUserProjectDeniedAndCompute403(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	// 1. AlloyDB missing alloydb.users.login must fail status with roles/alloydb.databaseUser.
+	st := newBaseFakeGCPState()
+	st.alloyDisabled = false
+	st.alloyClusters = map[string]gcp.AlloyDBCluster{
+		"projects/proj-a/locations/us-west1/clusters/c1": {
+			Name:          "projects/proj-a/locations/us-west1/clusters/c1",
+			State:         "READY",
+			NetworkConfig: gcp.AlloyDBNetworkConfig{Network: "projects/proj-a/global/networks/vpc-main"},
+		},
+	}
+	st.alloyInstances = map[string]gcp.AlloyDBInstance{
+		"projects/proj-a/locations/us-west1/clusters/c1/instances/primary": {
+			Name:          "projects/proj-a/locations/us-west1/clusters/c1/instances/primary",
+			State:         "READY",
+			IPAddress:     "10.0.2.20",
+			DatabaseFlags: map[string]string{"alloydb.iam_authentication": "on"},
+		},
+	}
+	// Grant alloydb.client permissions, but intentionally omit alloydb.users.login!
+	st.projPerms = []string{
+		"alloydb.instances.get", "alloydb.instances.connect", "alloydb.clusters.get",
+		"compute.subnetworks.list", "compute.firewalls.get", "compute.networks.getEffectiveFirewalls",
+		"serviceusage.services.use",
+	}
+
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-alloy",
+		"--connection-uri", "projects/proj-a/locations/us-west1/clusters/c1/instances/primary",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add alloy failed: %s", errOut.String())
+	}
+
+	customImg := "us-west1-docker.pkg.dev/proj-a/gcpg/gcpg-relay@sha256:" + strings.Repeat("f", 64)
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-alloy", "--image", customImg}); code != 0 {
+		t.Fatalf("relay create alloy failed: %s", errOut.String())
+	}
+
+	app, out, _ := newTestApp(srv, "", false)
+	code := app.Run(context.Background(), []string{"--config", cfgPath, "status", "my-alloy"})
+	if code == 0 || !strings.Contains(out.String(), "alloydb.users.login") || !strings.Contains(out.String(), "roles/alloydb.databaseUser") {
+		t.Fatalf("expected missing alloydb.users.login to fail status with roles/alloydb.databaseUser, code=%d out=%s", code, out.String())
+	}
+	if strings.Contains(out.String(), "roles/alloydb.client") {
+		t.Fatalf("should only recommend roles/alloydb.databaseUser when client perms are present, got:\n%s", out.String())
+	}
+
+	// 2. USER_PROJECT_DENIED on DB lookup must recommend roles/serviceusage.serviceUsageConsumer (not cloudsql.client).
+	st2 := newBaseFakeGCPState()
+	st2.sqlUserProjectDenied = true
+	srv2 := newFakeGCPServer(t, st2)
+	defer srv2.Close()
+
+	cfgPath2 := filepath.Join(dir, "config2.yaml")
+	app2, _, _ := newTestApp(srv2, "", false)
+	_ = app2.Run(context.Background(), []string{
+		"--config", cfgPath2, "config", "add", "my-sql",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", adcPath,
+	})
+	app2, out2, _ := newTestApp(srv2, "", false)
+	code2 := app2.Run(context.Background(), []string{"--config", cfgPath2, "status", "my-sql"})
+	if code2 == 0 || !strings.Contains(out2.String(), "roles/serviceusage.serviceUsageConsumer") || strings.Contains(out2.String(), "roles/cloudsql.client") {
+		t.Fatalf("expected USER_PROJECT_DENIED to suggest serviceUsageConsumer only, code=%d out=%s", code2, out2.String())
+	}
+
+	// 3. Compute 403 on GetFirewall and ListSubnetworks must suggest roles/compute.viewer (NOT gcpg relay create).
+	st.mu.Lock()
+	st.projPerms = append(st.projPerms, "alloydb.users.login")
+	st.firewallGetForbidden = true
+	st.subnetListForbidden = true
+	st.mu.Unlock()
+	app, out, _ = newTestApp(srv, "", false)
+	code = app.Run(context.Background(), []string{"--config", cfgPath, "status", "my-alloy"})
+	if code == 0 || !strings.Contains(out.String(), "roles/compute.viewer") || strings.Contains(out.String(), "gcpg relay create") {
+		t.Fatalf("expected Compute 403 to suggest roles/compute.viewer instead of relay create, code=%d out=%s", code, out.String())
+	}
+}
+
+func TestCloudRunTrafficPinningAndCLITerminalSanitization(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	st := newBaseFakeGCPState()
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	app, _, _ := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-sql",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatal("config add failed")
+	}
+
+	img := "us-west1-docker.pkg.dev/proj-a/gcpg/gcpg-relay@sha256:" + strings.Repeat("2", 64)
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", img}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+
+	// Pin traffic to an older revision and inject ANSI/OSC escape sequences into remote service fields.
+	st.mu.Lock()
+	svc := st.runServices["us-west1/gcpg-relay-vpc-main"]
+	svc.Traffic = []gcp.CloudRunTrafficTarget{
+		{Type: "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", Revision: "gcpg-relay-vpc-main-00001-old", Percent: 100},
+	}
+	svc.Template.Containers[0].Env[0].Value = "10.0.2.10:3307,\x1b]52;c;evil\x0710.0.9.9:3307"
+	svc.URI = "https://gcpg-relay-vpc-main-abc.a.run.app\x1b[31m"
+	st.runServices["us-west1/gcpg-relay-vpc-main"] = svc
+	st.mu.Unlock()
+
+	// 1. `gcpg relay list` must strip ANSI escapes from remote URI/fields.
+	app, out, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "list"}); code != 0 {
+		t.Fatalf("relay list failed: %s", errOut.String())
+	}
+	if strings.Contains(out.String(), "\x1b") {
+		t.Fatalf("relay list leaked raw ANSI escape: %q", out.String())
+	}
+
+	// 2. `gcpg relay destroy` (non-TTY refused after warning) must strip OSC/ANSI escapes from GCPG_ALLOWED_TARGETS.
+	app, _, errOut = newTestApp(srv, "", false)
+	_ = app.Run(context.Background(), []string{"--config", cfgPath, "relay", "destroy", "my-sql"})
+	if strings.Contains(errOut.String(), "\x1b") || strings.Contains(errOut.String(), "\x07") {
+		t.Fatalf("relay destroy warning leaked raw escape sequence: %q", errOut.String())
+	}
+
+	// 3. `gcpg status` must flag pinned traffic routing and sanitize remote strings.
+	app, out, _ = newTestApp(srv, "", false)
+	code := app.Run(context.Background(), []string{"--config", cfgPath, "status", "my-sql"})
+	if code == 0 || !strings.Contains(out.String(), "latest revision") {
+		t.Fatalf("expected status to fail on pinned traffic revision, code=%d out=%s", code, out.String())
+	}
+	if strings.Contains(out.String(), "\x1b") {
+		t.Fatalf("status leaked raw ANSI escape: %q", out.String())
+	}
+
+	// 4. `gcpg relay status` must report traffic_latest=false.
+	app, out, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "status", "my-sql"}); code != 0 || !strings.Contains(out.String(), "Traffic Routing:") {
+		t.Fatalf("expected relay status to warn about pinned traffic, code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// 5. `gcpg relay create` must reconcile traffic back to 100% LATEST!
+	st.mu.Lock()
+	svc = st.runServices["us-west1/gcpg-relay-vpc-main"]
+	svc.URI = "https://gcpg-relay-vpc-main-abc.a.run.app"
+	st.runServices["us-west1/gcpg-relay-vpc-main"] = svc
+	st.mu.Unlock()
+
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", img}); code != 0 {
+		t.Fatalf("relay create traffic reconcile failed: %s", errOut.String())
+	}
+	st.mu.Lock()
+	reconciled := st.runServices["us-west1/gcpg-relay-vpc-main"]
+	mask := st.lastPatchMask
+	st.mu.Unlock()
+	if !strings.Contains(mask, "traffic") {
+		t.Fatalf("expected 'traffic' in PATCH updateMask, got %q", mask)
+	}
+	if msg := relay.AuditServiceTraffic(reconciled); msg != "" {
+		t.Fatalf("reconciled service failed traffic audit: %s", msg)
+	}
+}
+
+func TestMediumBugsStatusSubnetworkMalformedConfigURIAndNonTTYSIGINT(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	st := newBaseFakeGCPState()
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	app, _, _ := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-sql",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatal("config add failed")
+	}
+	img := "us-west1-docker.pkg.dev/proj-a/gcpg/gcpg-relay@sha256:" + strings.Repeat("3", 64)
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", img}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+
+	// 1. Empty Subnetwork on single-subnet VPC must FAIL status (no fallback to autoSelectSubnet).
+	st.mu.Lock()
+	svc := st.runServices["us-west1/gcpg-relay-vpc-main"]
+	svc.Template.VPCAccess.NetworkInterfaces[0].Subnetwork = ""
+	st.runServices["us-west1/gcpg-relay-vpc-main"] = svc
+	st.mu.Unlock()
+
+	app, out, _ := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "status", "my-sql"}); code == 0 || !strings.Contains(out.String(), "empty subnetwork") {
+		t.Fatalf("expected empty subnetwork to fail status, code=%d out=%s", code, out.String())
+	}
+
+	// 2. Cross-region Subnetwork with matching short name must FAIL status.
+	st.mu.Lock()
+	svc = st.runServices["us-west1/gcpg-relay-vpc-main"]
+	svc.Template.VPCAccess.NetworkInterfaces[0].Subnetwork = "projects/proj-a/regions/us-east1/subnetworks/good-sub"
+	st.runServices["us-west1/gcpg-relay-vpc-main"] = svc
+	st.mu.Unlock()
+
+	app, out, _ = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "status", "my-sql"}); code == 0 || !strings.Contains(out.String(), "us-east1") {
+		t.Fatalf("expected cross-region subnetwork to fail status, code=%d out=%s", code, out.String())
+	}
+
+	// 3. Malformed raw URI in config remove --if-exists and config update must report URI error, not not-found.
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "remove", "--if-exists", "proj-a:us-west1:sql-1:extra"}); code == 0 || strings.Contains(errOut.String(), "not found") {
+		t.Fatalf("expected malformed URI parse error on config remove --if-exists, code=%d stderr=%q", code, errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "update", "proj-a:us-west1:sql-1:extra", "--db-name", "app"}); code == 0 || strings.Contains(errOut.String(), "gcpg config add") {
+		t.Fatalf("expected malformed URI parse error on config update (not config add hint), code=%d stderr=%q", code, errOut.String())
+	}
+}
+
+func TestRunChildClientForwardsSIGINTWhenNonTTY(t *testing.T) {
+	// Not t.Parallel(): sends SIGINT to the current test process.
+	dir := t.TempDir()
+	readyFile := filepath.Join(dir, "ready")
+	script := filepath.Join(dir, "wait-sigint.sh")
+	scriptSrc := "#!/bin/sh\ntrap 'exit 77' INT\ntouch " + readyFile + "\nwhile true; do sleep 1; done\n"
+	if err := os.WriteFile(script, []byte(scriptSrc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		code, _ := runChildClient(context.Background(), script, nil, os.Environ(), strings.NewReader(""), io.Discard, io.Discard, false)
+		done <- code
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+	select {
+	case code := <-done:
+		if code != 77 && code != 130 {
+			t.Fatalf("expected non-TTY child to receive forwarded SIGINT (exit 77 or 130), got %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("non-TTY runChildClient swallowed SIGINT and hung")
 	}
 }
