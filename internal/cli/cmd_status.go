@@ -6,8 +6,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/config"
+	"github.com/ryboe/gcpg/internal/gcp"
 	"github.com/ryboe/gcpg/internal/shellquote"
 )
 
@@ -93,45 +93,9 @@ func resolveStatusTargets(loaded *config.LoadedConfig, rawTarget string) ([]conf
 	return targets, "", nil
 }
 
-type statusCredCache struct {
-	mu      sync.Mutex
-	entries map[string]*statusCredEntry
-}
-
-type statusCredEntry struct {
-	done  chan struct{}
-	creds *auth.Credentials
-	err   error
-}
-
-func newStatusCredCache() *statusCredCache {
-	return &statusCredCache{entries: make(map[string]*statusCredEntry)}
-}
-
-func (c *statusCredCache) load(rc *runContext, configCredsPath string) (*auth.Credentials, error) {
-	key, err := auth.ResolveCredentialPath(configCredsPath)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok {
-		c.mu.Unlock()
-		<-entry.done
-		return entry.creds, entry.err
-	}
-	entry := &statusCredEntry{done: make(chan struct{})}
-	c.entries[key] = entry
-	c.mu.Unlock()
-
-	entry.creds, entry.err = rc.loadCredentials(configCredsPath)
-	close(entry.done)
-	return entry.creds, entry.err
-}
-
 func evaluateTargetsConcurrently(rc *runContext, targets []config.ResolvedTarget) []statusResultJSON {
 	results := make([]statusResultJSON, len(targets))
-	credCache := newStatusCredCache()
+	evalCache := newStatusEvalCache()
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 
@@ -139,14 +103,14 @@ func evaluateTargetsConcurrently(rc *runContext, targets []config.ResolvedTarget
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = evaluateSingleTarget(rc, credCache, rt)
+			results[i] = evaluateSingleTarget(rc, evalCache, rt)
 		})
 	}
 	wg.Wait()
 	return results
 }
 
-func evaluateSingleTarget(rc *runContext, credCache *statusCredCache, rt config.ResolvedTarget) statusResultJSON {
+func evaluateSingleTarget(rc *runContext, evalCache *statusEvalCache, rt config.ResolvedTarget) statusResultJSON {
 	res := statusResultJSON{
 		Target:  rt.URI.String(),
 		Name:    rt.Name,
@@ -156,7 +120,7 @@ func evaluateSingleTarget(rc *runContext, credCache *statusCredCache, rt config.
 		Checks:  make([]statusCheckJSON, 0, 5),
 	}
 
-	creds, principal, credCheck := runCredentialsCheck(rc, credCache, rt)
+	creds, principal, credCheck := runCredentialsCheck(rc, evalCache.creds, rt)
 	res.Checks = append(res.Checks, credCheck)
 	if !credCheck.OK || creds == nil {
 		res.Ready = false
@@ -174,14 +138,28 @@ func evaluateSingleTarget(rc *runContext, credCache *statusCredCache, rt config.
 		return res
 	}
 
-	relaySvc, relayCheck := runRelayCheck(rc.ctx, client, creds, principal, dt, rt)
-	res.Checks = append(res.Checks, relayCheck)
+	projPerms := requiredProjectPermissions(dt.Target.Type, creds.IsAuthorizedUser())
+	var (
+		relaySvc     *gcp.CloudRunService
+		relayCheck   statusCheckJSON
+		fwCheck      statusCheckJSON
+		grantedProj  []string
+		projPermsErr error
+		wg           sync.WaitGroup
+	)
+	wg.Go(func() {
+		relaySvc, relayCheck = runRelayCheck(rc.ctx, client, evalCache, creds, principal, dt, rt)
+	})
+	wg.Go(func() {
+		fwCheck = runFirewallCheck(rc.ctx, client, principal, dt, rt)
+	})
+	wg.Go(func() {
+		grantedProj, projPermsErr = evalCache.testProjectPermissions(rc.ctx, client, creds.Path, dt.Target.Project, projPerms)
+	})
+	wg.Wait()
 
-	fwCheck := runFirewallCheck(rc.ctx, client, principal, dt, rt)
-	res.Checks = append(res.Checks, fwCheck)
-
-	iamCheck := runIAMCheck(rc.ctx, client, creds, principal, dt, relaySvc)
-	res.Checks = append(res.Checks, iamCheck)
+	iamCheck := runIAMCheck(rc.ctx, client, evalCache, creds, principal, dt, relaySvc, projPerms, grantedProj, projPermsErr)
+	res.Checks = append(res.Checks, relayCheck, fwCheck, iamCheck)
 
 	res.Ready = allChecksOK(res.Checks)
 	return res

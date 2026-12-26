@@ -129,7 +129,7 @@ type listForwardingRulesResponse struct {
 func (c *Client) ListSubnetworks(ctx context.Context, project, region string) ([]Subnetwork, error) {
 	base := fmt.Sprintf("%s/compute/v1/projects/%s/regions/%s/subnetworks",
 		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(region))
-	return listPages(ctx, c, base, project, func(p listSubnetworksResponse) ([]Subnetwork, string) {
+	return listPages(ctx, c, base, project, "maxResults", 500, func(p listSubnetworksResponse) ([]Subnetwork, string) {
 		return p.Items, p.NextPageToken
 	})
 }
@@ -138,7 +138,7 @@ func (c *Client) ListSubnetworks(ctx context.Context, project, region string) ([
 func (c *Client) ListForwardingRules(ctx context.Context, project, region string) ([]ForwardingRule, error) {
 	base := fmt.Sprintf("%s/compute/v1/projects/%s/regions/%s/forwardingRules",
 		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(region))
-	return listPages(ctx, c, base, project, func(p listForwardingRulesResponse) ([]ForwardingRule, string) {
+	return listPages(ctx, c, base, project, "maxResults", 500, func(p listForwardingRulesResponse) ([]ForwardingRule, string) {
 		return p.Items, p.NextPageToken
 	})
 }

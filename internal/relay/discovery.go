@@ -384,32 +384,51 @@ func collectAlloyDBRegionEndpoints(ctx context.Context, client *gcp.Client, proj
 	if err != nil {
 		return err
 	}
+	if len(clusters) == 0 {
+		return nil
+	}
+	clusterVPCByID := make(map[string]string, len(clusters))
 	for _, cluster := range clusters {
 		clusterID := ExtractServiceShortName(cluster.Name)
-		clusterVPC := ""
 		if privNet := alloyDBClusterNetwork(cluster); privNet != "" {
 			if parsedVPC, err := ParseVPCFromSelfLink(privNet, project, projNum); err == nil {
-				clusterVPC = parsedVPC
-			}
-		}
-
-		instances, err := client.ListAlloyDBInstances(ctx, project, region, clusterID)
-		if err != nil {
-			return err
-		}
-		for _, inst := range instances {
-			instID := fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s",
-				project, region, clusterID, ExtractServiceShortName(inst.Name))
-			if clusterVPC == vpc && inst.IPAddress != "" {
-				acc.addIP(inst.IPAddress, 5433)
-				acc.addInstance(instID)
-			}
-			if inst.PSCInstanceConfig.ServiceAttachmentLink != "" {
-				acc.addPSCInstance(inst.PSCInstanceConfig.ServiceAttachmentLink, rulesByTarget, collectAlloyDBPSCDNS(inst), 5433, instID)
+				clusterVPCByID[clusterID] = parsedVPC
 			}
 		}
 	}
+
+	// AlloyDB Admin v1 supports wildcard clusters/-/instances so all clusters
+	// in region are enumerated in a single paginated request instead of N+1 calls.
+	instances, err := client.ListAlloyDBInstances(ctx, project, region, "-")
+	if err != nil {
+		return err
+	}
+	for _, inst := range instances {
+		clusterID := extractAlloyDBClusterID(inst.Name)
+		if clusterID == "" {
+			continue
+		}
+		instID := fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s",
+			project, region, clusterID, ExtractServiceShortName(inst.Name))
+		if clusterVPCByID[clusterID] == vpc && inst.IPAddress != "" {
+			acc.addIP(inst.IPAddress, 5433)
+			acc.addInstance(instID)
+		}
+		if inst.PSCInstanceConfig.ServiceAttachmentLink != "" {
+			acc.addPSCInstance(inst.PSCInstanceConfig.ServiceAttachmentLink, rulesByTarget, collectAlloyDBPSCDNS(inst), 5433, instID)
+		}
+	}
 	return nil
+}
+
+func extractAlloyDBClusterID(instanceName string) string {
+	parts := strings.Split(strings.Trim(instanceName, "/"), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "clusters" {
+			return parts[i+1]
+		}
+	}
+	return ""
 }
 
 func alloyDBClusterNetwork(cluster gcp.AlloyDBCluster) string {

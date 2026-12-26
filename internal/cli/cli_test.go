@@ -62,10 +62,13 @@ type fakeGCPState struct {
 	runPerms          []string
 	projPerms         []string
 
-	tokenHits        int
-	userinfoHits     int
-	runLocationsHits int
-	sqlListHits      int
+	tokenHits         int
+	userinfoHits      int
+	runLocationsHits  int
+	runServiceGetHits int
+	runPermHits       int
+	subnetListHits    int
+	sqlListHits       int
 	createOrder      []string
 	lastPatchMask    string
 	lastPatchBody    string
@@ -290,6 +293,7 @@ func (st *fakeGCPState) handleIAM(w http.ResponseWriter, r *http.Request, path s
 func (st *fakeGCPState) handleCompute(w http.ResponseWriter, r *http.Request, path string) bool {
 	switch {
 	case strings.Contains(path, "/subnetworks"):
+		st.subnetListHits++
 		if st.subnetListForbidden {
 			writeGCPError(w, 403, "PERMISSION_DENIED", "compute.subnetworks.list denied")
 			return true
@@ -452,12 +456,14 @@ func (st *fakeGCPState) handleCloudRunCollection(w http.ResponseWriter, r *http.
 
 func (st *fakeGCPState) handleCloudRunService(w http.ResponseWriter, r *http.Request, region, svcID string) {
 	if strings.HasSuffix(svcID, ":testIamPermissions") {
+		st.runPermHits++
 		_ = json.MarshalWrite(w, map[string]any{"permissions": st.runPerms})
 		return
 	}
 	key := region + "/" + svcID
 	switch r.Method {
 	case http.MethodGet:
+		st.runServiceGetHits++
 		if st.runGetForbidden {
 			writeGCPError(w, 403, "PERMISSION_DENIED", "run.services.get denied")
 			return
@@ -3418,5 +3424,102 @@ func TestOperationalCLIOrphanedRelayShadowingAndVPCFlags(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "gcpg-relay-vpc-alt") {
 		t.Fatalf("expected relay in vpc-alt, got stdout:\n%s", out.String())
+	}
+}
+
+func TestPerformanceStatusAndRelayListDeduplicateCalls(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	st := newBaseFakeGCPState()
+	st.sqlInstances["sql-2"] = gcp.CloudSQLInstance{
+		Name:            "sql-2",
+		Region:          "us-west1",
+		State:           "RUNNABLE",
+		DatabaseVersion: "POSTGRES_18",
+		IPAddresses:     []gcp.CloudSQLIPAddress{{Type: "PRIVATE", IPAddress: "10.0.2.11"}},
+		Settings: gcp.CloudSQLSettings{
+			DatabaseFlags:   []gcp.CloudSQLDatabaseFlag{{Name: "cloudsql.iam_authentication", Value: "on"}},
+			IPConfiguration: gcp.CloudSQLIPConfig{PrivateNetwork: "projects/proj-a/global/networks/vpc-main"},
+		},
+	}
+	st.sqlInstances["sql-3"] = gcp.CloudSQLInstance{
+		Name:            "sql-3",
+		Region:          "us-west1",
+		State:           "RUNNABLE",
+		DatabaseVersion: "POSTGRES_18",
+		IPAddresses:     []gcp.CloudSQLIPAddress{{Type: "PRIVATE", IPAddress: "10.0.2.12"}},
+		Settings: gcp.CloudSQLSettings{
+			DatabaseFlags:   []gcp.CloudSQLDatabaseFlag{{Name: "cloudsql.iam_authentication", Value: "on"}},
+			IPConfiguration: gcp.CloudSQLIPConfig{PrivateNetwork: "projects/proj-a/global/networks/vpc-main"},
+		},
+	}
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	for _, name := range []string{"sql-1", "sql-2", "sql-3"} {
+		app, _, errOut := newTestApp(srv, "", false)
+		if code := app.Run(context.Background(), []string{
+			"--config", cfgPath, "config", "add", "db-" + name,
+			"--connection-uri", "proj-a:us-west1:" + name,
+			"--credentials-path", adcPath,
+		}); code != 0 {
+			t.Fatalf("config add %s failed: %s", name, errOut.String())
+		}
+	}
+
+	img := relay.OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "db-sql-1", "--image", img}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+
+	// Reset counters and run `gcpg status` across all 3 targets sharing the same VPC & ADC.
+	st.mu.Lock()
+	st.tokenHits = 0
+	st.userinfoHits = 0
+	st.runServiceGetHits = 0
+	st.runPermHits = 0
+	st.subnetListHits = 0
+	st.mu.Unlock()
+
+	app, out, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "status", "--json"}); code != 0 {
+		t.Fatalf("status --json across 3 targets failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	st.mu.Lock()
+	tokHits, uiHits, runGetHits, runPermHits, subHits := st.tokenHits, st.userinfoHits, st.runServiceGetHits, st.runPermHits, st.subnetListHits
+	st.mu.Unlock()
+	if tokHits != 1 || uiHits != 1 || runGetHits != 1 || runPermHits != 1 || subHits != 1 {
+		t.Fatalf("expected deduplicated status calls (1 each across 3 shared-VPC targets), got token=%d userinfo=%d runGet=%d runPerm=%d subnets=%d",
+			tokHits, uiHits, runGetHits, runPermHits, subHits)
+	}
+
+	// Add a 4th DB in a second region sharing the SAME ADC and verify `relay list`
+	// shares credentials (1 /token hit instead of 2).
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "db-east",
+		"--connection-uri", "proj-a:us-east1:sql-east",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add db-east failed: %s", errOut.String())
+	}
+	st.mu.Lock()
+	st.tokenHits = 0
+	st.mu.Unlock()
+
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "list", "--json"}); code != 0 {
+		t.Fatalf("relay list --json failed: code=%d stderr=%q", code, errOut.String())
+	}
+	st.mu.Lock()
+	listTokHits := st.tokenHits
+	st.mu.Unlock()
+	if listTokHits != 1 {
+		t.Fatalf("expected relay list across 2 regions with same creds to hit /token once, got %d", listTokHits)
 	}
 }

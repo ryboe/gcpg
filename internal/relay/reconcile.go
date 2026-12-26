@@ -117,15 +117,18 @@ func verifyManagedRelayOwnership(svc gcp.CloudRunService, serviceID, project, re
 	)
 }
 
-func checkExistingRelayOwnership(ctx context.Context, client *gcp.Client, project, region, serviceID string) error {
+func fetchExistingManagedRelay(ctx context.Context, client *gcp.Client, project, region, serviceID string) (*gcp.CloudRunService, error) {
 	existing, err := client.GetCloudRunService(ctx, project, region, serviceID)
 	if err != nil {
 		if gcp.IsNotFound(err) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("get Cloud Run service %s: %w", serviceID, err)
+		return nil, fmt.Errorf("get Cloud Run service %s: %w", serviceID, err)
 	}
-	return verifyManagedRelayOwnership(existing, serviceID, project, region, "modify")
+	if err := verifyManagedRelayOwnership(existing, serviceID, project, region, "modify"); err != nil {
+		return nil, err
+	}
+	return &existing, nil
 }
 
 // ReconcileRelay idempotently creates or updates the scoped dual-stack VPC
@@ -142,7 +145,8 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 	}
 
 	serviceID := ServiceName(dt.VPC)
-	if err := checkExistingRelayOwnership(ctx, client, dt.Target.Project, dt.Target.Region, serviceID); err != nil {
+	existingSvc, err := fetchExistingManagedRelay(ctx, client, dt.Target.Project, dt.Target.Region, serviceID)
+	if err != nil {
 		return CreateResult{}, err
 	}
 
@@ -166,7 +170,7 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 	}
 
 	requiresInternalIPv6 := dt.UsesInternalIPv6 || len(regionEndpoints.IPv6CIDRs) > 0
-	chosenSubnet, err := chooseReconcileSubnet(ctx, client, dt, serviceID, opts.ExplicitSubnet, requiresInternalIPv6)
+	chosenSubnet, err := chooseReconcileSubnet(ctx, client, dt, existingSvc, opts.ExplicitSubnet, requiresInternalIPv6)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -180,6 +184,7 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 	svc, created, updated, imgNotice, err := reconcileCloudRunService(ctx, client, serviceReconcileParams{
 		Target:         dt,
 		ServiceID:      serviceID,
+		Existing:       existingSvc,
 		SubnetName:     chosenSubnet.Name,
 		CallerAudience: creds.DesiredRelayAudience(),
 		AllowedTargets: regionEndpoints.AllowedTargets,
@@ -229,7 +234,7 @@ func checkReconcileShadowingWarnings(ctx context.Context, client *gcp.Client, pr
 	}
 }
 
-func chooseReconcileSubnet(ctx context.Context, client *gcp.Client, dt DiscoveredTarget, serviceID, explicitSubnet string, requiresInternalIPv6 bool) (gcp.Subnetwork, error) {
+func chooseReconcileSubnet(ctx context.Context, client *gcp.Client, dt DiscoveredTarget, existingSvc *gcp.CloudRunService, explicitSubnet string, requiresInternalIPv6 bool) (gcp.Subnetwork, error) {
 	subnets, err := client.ListSubnetworks(ctx, dt.Target.Project, dt.Target.Region)
 	if err != nil {
 		return gcp.Subnetwork{}, fmt.Errorf("list subnets in %s/%s: %w", dt.Target.Project, dt.Target.Region, err)
@@ -237,11 +242,7 @@ func chooseReconcileSubnet(ctx context.Context, client *gcp.Client, dt Discovere
 	if explicitSubnet != "" {
 		return SelectSubnet(subnets, dt.Target.Project, dt.ProjectNumber, dt.VPC, explicitSubnet, requiresInternalIPv6)
 	}
-	existingSubnet, err := existingRelaySubnetName(ctx, client, dt, serviceID)
-	if err != nil {
-		return gcp.Subnetwork{}, err
-	}
-	if existingSubnet != "" {
+	if existingSubnet := existingRelaySubnetName(existingSvc, dt); existingSubnet != "" {
 		if sn, selErr := SelectSubnet(subnets, dt.Target.Project, dt.ProjectNumber, dt.VPC, existingSubnet, requiresInternalIPv6); selErr == nil {
 			return sn, nil
 		}
@@ -249,27 +250,21 @@ func chooseReconcileSubnet(ctx context.Context, client *gcp.Client, dt Discovere
 	return SelectSubnet(subnets, dt.Target.Project, dt.ProjectNumber, dt.VPC, "", requiresInternalIPv6)
 }
 
-func existingRelaySubnetName(ctx context.Context, client *gcp.Client, dt DiscoveredTarget, serviceID string) (string, error) {
-	svc, err := client.GetCloudRunService(ctx, dt.Target.Project, dt.Target.Region, serviceID)
-	if err != nil {
-		if gcp.IsNotFound(err) {
-			return "", nil
-		}
-		return "", fmt.Errorf("get Cloud Run service %s: %w", serviceID, err)
-	}
-	if svc.Template == nil || svc.Template.VPCAccess == nil || len(svc.Template.VPCAccess.NetworkInterfaces) == 0 {
-		return "", nil
+func existingRelaySubnetName(svc *gcp.CloudRunService, dt DiscoveredTarget) string {
+	if svc == nil || svc.Template == nil || svc.Template.VPCAccess == nil || len(svc.Template.VPCAccess.NetworkInterfaces) == 0 {
+		return ""
 	}
 	ni := svc.Template.VPCAccess.NetworkInterfaces[0]
 	if ni.Network != "" && ni.Network != dt.VPC && !FirewallNetworkMatches(ni.Network, dt.Target.Project, dt.ProjectNumber, dt.VPC) {
-		return "", nil
+		return ""
 	}
-	return ExtractSubnetworkName(ni.Subnetwork), nil
+	return ExtractSubnetworkName(ni.Subnetwork)
 }
 
 type serviceReconcileParams struct {
 	Target         DiscoveredTarget
 	ServiceID      string
+	Existing       *gcp.CloudRunService
 	SubnetName     string
 	CallerAudience string
 	AllowedTargets []string
@@ -285,23 +280,31 @@ func reconcileCloudRunService(ctx context.Context, client *gcp.Client, p service
 	saEmail := ServiceAccountEmail(project)
 	saRetries := 0
 	etagAttempts := 0
+	prefetched := p.Existing
+	hasPrefetched := true
 
 	for etagAttempts < maxETagRetries {
-		existing, getErr := client.GetCloudRunService(ctx, project, region, p.ServiceID)
 		var existingPtr *gcp.CloudRunService
-		existingImage := ""
-		if getErr != nil {
-			if !gcp.IsNotFound(getErr) {
-				return gcp.CloudRunService{}, false, false, "", fmt.Errorf("get Cloud Run service %s: %w", p.ServiceID, getErr)
-			}
+		if hasPrefetched {
+			existingPtr = prefetched
+			hasPrefetched = false
 		} else {
-			if err := verifyManagedRelayOwnership(existing, p.ServiceID, project, region, "modify"); err != nil {
-				return gcp.CloudRunService{}, false, false, "", err
+			existing, getErr := client.GetCloudRunService(ctx, project, region, p.ServiceID)
+			if getErr != nil {
+				if !gcp.IsNotFound(getErr) {
+					return gcp.CloudRunService{}, false, false, "", fmt.Errorf("get Cloud Run service %s: %w", p.ServiceID, getErr)
+				}
+			} else {
+				if err := verifyManagedRelayOwnership(existing, p.ServiceID, project, region, "modify"); err != nil {
+					return gcp.CloudRunService{}, false, false, "", err
+				}
+				existingPtr = &existing
 			}
-			existingPtr = &existing
-			if existing.Template != nil && len(existing.Template.Containers) > 0 {
-				existingImage = existing.Template.Containers[0].Image
-			}
+		}
+
+		existingImage := ""
+		if existingPtr != nil && existingPtr.Template != nil && len(existingPtr.Template.Containers) > 0 {
+			existingImage = existingPtr.Template.Containers[0].Image
 		}
 
 		imgRes, err := ResolveReconcileImage(p.ExplicitImage, existingImage, p.OfficialPinned, p.OfficialRepo)
@@ -338,6 +341,7 @@ func reconcileCloudRunService(ctx context.Context, client *gcp.Client, p service
 			return gcp.CloudRunService{}, false, false, "", fmt.Errorf("create Cloud Run relay %s: %w", p.ServiceID, createErr)
 		}
 
+		existing := *existingPtr
 		mask := DiffServiceUpdateMask(existing, desired, p.Target.ProjectNumber)
 		if len(mask) == 0 {
 			return existing, false, false, imgRes.Notice, nil
@@ -417,7 +421,7 @@ func ReconcileVPCFirewalls(
 	project, projNum, vpc, activeRegion string,
 	cachedActiveRegionEndpoints *EndpointSet,
 ) (FirewallPlan, error) {
-	activeRegions, err := DiscoverActiveRelayRegionsForVPC(ctx, client, project, vpc)
+	activeRegions, err := discoverActiveRelayRegionsForVPCExcluding(ctx, client, project, vpc, activeRegion)
 	if err != nil {
 		return FirewallPlan{}, err
 	}
@@ -713,38 +717,65 @@ func forEachCloudRunRegion[T any](
 	ctx context.Context,
 	client *gcp.Client,
 	project string,
-	fn func(region string) (T, error),
+	skipRegion string,
+	fn func(ctx context.Context, region string) (T, error),
 ) ([]T, error) {
 	locations, err := client.ListCloudRunLocations(ctx, project)
 	if err != nil {
 		return nil, fmt.Errorf("list Cloud Run regions in %s: %w", project, err)
 	}
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+
 	type item struct {
 		val T
-		err error
 	}
 	results := make([]item, len(locations))
 	sem := make(chan struct{}, regionFanoutConcurrency)
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
 
 	for i, region := range locations {
+		if skipRegion != "" && region == skipRegion {
+			continue
+		}
 		wg.Go(func() {
-			sem <- struct{}{}
+			select {
+			case <-scanCtx.Done():
+				return
+			case sem <- struct{}{}:
+			}
 			defer func() { <-sem }()
-			val, fnErr := fn(region)
+			if scanCtx.Err() != nil {
+				return
+			}
+			val, fnErr := fn(scanCtx, region)
 			if gcp.IsLocationPolicyViolated(fnErr) {
 				return
 			}
-			results[i] = item{val: val, err: fnErr}
+			if fnErr != nil {
+				errOnce.Do(func() {
+					firstErr = fnErr
+					cancelScan()
+				})
+				return
+			}
+			results[i] = item{val: val}
 		})
 	}
 	wg.Wait()
 
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out := make([]T, 0, len(results))
 	for _, r := range results {
-		if r.err != nil {
-			return nil, r.err
-		}
 		out = append(out, r.val)
 	}
 	return out, nil
@@ -754,9 +785,13 @@ func forEachCloudRunRegion[T any](
 // that currently host a gcpg-managed relay service for vpc using bounded
 // concurrency across Cloud Run regions.
 func DiscoverActiveRelayRegionsForVPC(ctx context.Context, client *gcp.Client, project, vpc string) ([]string, error) {
+	return discoverActiveRelayRegionsForVPCExcluding(ctx, client, project, vpc, "")
+}
+
+func discoverActiveRelayRegionsForVPCExcluding(ctx context.Context, client *gcp.Client, project, vpc, skipRegion string) ([]string, error) {
 	wantSvc := ServiceName(vpc)
-	matched, err := forEachCloudRunRegion(ctx, client, project, func(region string) (string, error) {
-		svc, getErr := client.GetCloudRunService(ctx, project, region, wantSvc)
+	matched, err := forEachCloudRunRegion(ctx, client, project, skipRegion, func(scanCtx context.Context, region string) (string, error) {
+		svc, getErr := client.GetCloudRunService(scanCtx, project, region, wantSvc)
 		if getErr != nil {
 			if gcp.IsNotFound(getErr) {
 				return "", nil
@@ -784,8 +819,8 @@ func DiscoverActiveRelayRegionsForVPC(ctx context.Context, client *gcp.Client, p
 // ListManagedRelaysInProject scans all Cloud Run regions in project with
 // bounded concurrency and returns all managed-by=gcpg relays.
 func ListManagedRelaysInProject(ctx context.Context, client *gcp.Client, project string) ([]gcp.CloudRunService, error) {
-	perRegion, err := forEachCloudRunRegion(ctx, client, project, func(region string) ([]gcp.CloudRunService, error) {
-		return ListManagedRelaysInRegion(ctx, client, project, region)
+	perRegion, err := forEachCloudRunRegion(ctx, client, project, "", func(scanCtx context.Context, region string) ([]gcp.CloudRunService, error) {
+		return ListManagedRelaysInRegion(scanCtx, client, project, region)
 	})
 	if err != nil {
 		return nil, err

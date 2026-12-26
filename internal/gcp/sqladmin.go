@@ -67,7 +67,7 @@ func (c *Client) GetCloudSQLInstance(ctx context.Context, project, instance stri
 // ListCloudSQLInstances lists all Cloud SQL instances in a project (paginated).
 func (c *Client) ListCloudSQLInstances(ctx context.Context, project string) ([]CloudSQLInstance, error) {
 	base := fmt.Sprintf("%s/v1/projects/%s/instances", c.endpoints.SQLAdmin, url.PathEscape(project))
-	return listPages(ctx, c, base, project, func(p listCloudSQLResponse) ([]CloudSQLInstance, string) {
+	return listPages(ctx, c, base, project, "maxResults", 1000, func(p listCloudSQLResponse) ([]CloudSQLInstance, string) {
 		return p.Items, p.NextPageToken
 	})
 }

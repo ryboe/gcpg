@@ -4,14 +4,56 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	"cloud.google.com/go/alloydbconn"
+	gauth "cloud.google.com/go/auth"
 	"cloud.google.com/go/cloudsqlconn"
 
 	"github.com/ryboe/gcpg/internal/auth"
 	"github.com/ryboe/gcpg/internal/relay"
 	"github.com/ryboe/gcpg/internal/uri"
 )
+
+const (
+	cloudSQLLoginScope        = "https://www.googleapis.com/auth/sqlservice.login"
+	alloyDBLoginScope         = "https://www.googleapis.com/auth/alloydb.login"
+	connectorLoginMinValidity = 5 * time.Minute // exceeds cloudsqlconn's 4m30s IAM cert refresh buffer
+)
+
+type credsTokenProvider struct {
+	creds       *auth.Credentials
+	scope       string
+	minValidity time.Duration
+}
+
+func (p credsTokenProvider) Token(ctx context.Context) (*gauth.Token, error) {
+	tok, exp, err := p.creds.ScopedAccessToken(ctx, p.scope, p.minValidity)
+	if err != nil {
+		return nil, err
+	}
+	return &gauth.Token{
+		Value:  tok,
+		Type:   "Bearer",
+		Expiry: exp,
+	}, nil
+}
+
+func newConnectorAuthCredentials(creds *auth.Credentials, scope, quotaProject string, minValidity time.Duration) *gauth.Credentials {
+	opts := &gauth.CredentialsOptions{
+		TokenProvider: credsTokenProvider{
+			creds:       creds,
+			scope:       scope,
+			minValidity: minValidity,
+		},
+	}
+	if quotaProject != "" && creds.IsAuthorizedUser() {
+		opts.QuotaProjectIDProvider = gauth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+			return quotaProject, nil
+		})
+	}
+	return gauth.NewCredentials(opts)
+}
 
 // ConnectorDialer wraps a single reused cloudsqlconn.Dialer or alloydbconn.Dialer.
 type ConnectorDialer struct {
@@ -61,12 +103,10 @@ func NewConnectorDialer(ctx context.Context, creds *auth.Credentials, dt relay.D
 }
 
 func newCloudSQLConnector(ctx context.Context, creds *auth.Credentials, dt relay.DiscoveredTarget, relayDialer *RelayDialer) (*ConnectorDialer, error) {
-	credJSON, err := creds.JSONWithQuotaProject(dt.Target.Project)
-	if err != nil {
-		return nil, fmt.Errorf("prepare Cloud SQL connector credentials: %w", err)
-	}
+	apiCreds := newConnectorAuthCredentials(creds, "", dt.Target.Project, auth.IDTokenSkewBuffer)
+	loginCreds := newConnectorAuthCredentials(creds, cloudSQLLoginScope, "", connectorLoginMinValidity)
 	opts := []cloudsqlconn.Option{
-		cloudsqlconn.WithCredentialsJSON(credJSON),
+		cloudsqlconn.WithIAMAuthNCredentials(apiCreds, loginCreds),
 		cloudsqlconn.WithIAMAuthN(),
 		cloudsqlconn.WithBuiltInMetrics(false),
 		cloudsqlconn.WithLazyRefresh(),
@@ -98,12 +138,11 @@ func cloudSQLIPOption(mode relay.ConnectivityMode) cloudsqlconn.DialOption {
 }
 
 func newAlloyDBConnector(ctx context.Context, creds *auth.Credentials, dt relay.DiscoveredTarget, relayDialer *RelayDialer) (*ConnectorDialer, error) {
-	credJSON, err := creds.JSONWithQuotaProject(dt.Target.Project)
-	if err != nil {
-		return nil, fmt.Errorf("prepare AlloyDB connector credentials: %w", err)
-	}
+	apiCreds := newConnectorAuthCredentials(creds, "", dt.Target.Project, auth.IDTokenSkewBuffer)
+	loginCreds := newConnectorAuthCredentials(creds, alloyDBLoginScope, "", connectorLoginMinValidity)
 	opts := []alloydbconn.Option{
-		alloydbconn.WithCredentialsJSON(credJSON),
+		alloydbconn.WithCredentials(apiCreds),
+		alloydbconn.WithIAMAuthNCredentials(loginCreds),
 		alloydbconn.WithIAMAuthN(),
 		alloydbconn.WithOptOutOfBuiltInTelemetry(),
 		alloydbconn.WithLazyRefresh(),
