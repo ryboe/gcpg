@@ -28,6 +28,9 @@ import (
 
 func buildTestJWT(t *testing.T, claims auth.JWTClaims) string {
 	t.Helper()
+	if claims.Iss == "" {
+		claims.Iss = "https://accounts.google.com"
+	}
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 	body, err := json.Marshal(claims)
 	if err != nil {
@@ -588,7 +591,7 @@ func TestValidateStartupHeaderCases(t *testing.T) {
 		t.Fatalf("valid StartupMessage rejected: %v", err)
 	}
 
-	for _, cancelLen := range []uint32{12, 16, 40, 264} {
+	for _, cancelLen := range []uint32{16, 40, 264, 268} {
 		var validCancel [8]byte
 		binary.BigEndian.PutUint32(validCancel[0:4], cancelLen)
 		binary.BigEndian.PutUint32(validCancel[4:8], pgCancelRequestCode)
@@ -596,7 +599,7 @@ func TestValidateStartupHeaderCases(t *testing.T) {
 			t.Fatalf("valid CancelRequest (len=%d) rejected: %v", cancelLen, err)
 		}
 	}
-	for _, badCancelLen := range []uint32{8, 268} {
+	for _, badCancelLen := range []uint32{8, 12, 272} {
 		var badCancel [8]byte
 		binary.BigEndian.PutUint32(badCancel[0:4], badCancelLen)
 		binary.BigEndian.PutUint32(badCancel[4:8], pgCancelRequestCode)
@@ -683,6 +686,7 @@ func TestParseStartupUserAndLocalUserEnforcement(t *testing.T) {
 		{0},
 		[]byte("database\x00postgres\x00\x00"),
 		[]byte("user\x00dev"),
+		[]byte("user\x00dev\x00"),
 		[]byte("user\x00\x00"),
 		[]byte("user\x00dev\x00\x00extra\x00"),
 		[]byte("user\x00"),
@@ -735,7 +739,8 @@ func TestParseStartupUserAndLocalUserEnforcement(t *testing.T) {
 		t.Fatalf("ErrorResponse missing 28000 SQLSTATE or expected user: %q", errWire)
 	}
 
-	// 3. CancelRequest passes through without a user check.
+	// 3. CancelRequest buffers full packet (16 bytes) without a user check, and a truncated
+	// 8-byte CancelRequest times out locally under greetingTimeout before dialing upstream.
 	c3, s3 := net.Pipe()
 	defer c3.Close() //nolint:errcheck // net.Pipe cleanup
 	defer s3.Close() //nolint:errcheck // net.Pipe cleanup
@@ -743,9 +748,19 @@ func TestParseStartupUserAndLocalUserEnforcement(t *testing.T) {
 	go func() {
 		_, _ = c3.Write(cancelMsg)
 	}()
-	gotCancelHdr, err := ReadPostgresGreeting(s3, time.Second, "dev@example.com", []pgoptions.Pair{{Key: "default_transaction_read_only", Value: "on"}})
-	if err != nil || !bytes.Equal(gotCancelHdr, cancelMsg[:8]) {
-		t.Fatalf("CancelRequest with expectedUser = (%x, %v), want (%x, nil)", gotCancelHdr, err, cancelMsg[:8])
+	gotCancel, err := ReadPostgresGreeting(s3, time.Second, "dev@example.com", []pgoptions.Pair{{Key: "default_transaction_read_only", Value: "on"}})
+	if err != nil || !bytes.Equal(gotCancel, cancelMsg) {
+		t.Fatalf("CancelRequest with expectedUser = (%x, %v), want (%x, nil)", gotCancel, err, cancelMsg)
+	}
+
+	c3Trunc, s3Trunc := net.Pipe()
+	defer c3Trunc.Close() //nolint:errcheck // net.Pipe cleanup
+	defer s3Trunc.Close() //nolint:errcheck // net.Pipe cleanup
+	go func() {
+		_, _ = c3Trunc.Write(cancelMsg[:8]) // send only 8-byte header, stall body
+	}()
+	if _, err := ReadPostgresGreeting(s3Trunc, 60*time.Millisecond, "dev@example.com", nil); err == nil {
+		t.Fatal("expected truncated 8-byte CancelRequest to fail greeting timeout locally")
 	}
 
 	// 4. StartupOptions are injected into StartupMessage, overriding any earlier client-sent GUC of the same key.
@@ -845,5 +860,193 @@ func TestLocalProxyUpstreamDialErrorWritesPGErrorResponse(t *testing.T) {
 	_ = c2.Close()
 	if len(cancelResp) != 0 {
 		t.Fatalf("CancelRequest dial error must not write ErrorResponse, got %x", cancelResp)
+	}
+}
+
+func TestKeepaliveBackpressureSurvivalAndFastCloseOnDeadPeer(t *testing.T) {
+	t.Parallel()
+
+	// 1. Live relay echo server: pausing client Read (like psql pager / slow pg_dump)
+	// for > 3x (PingInterval + PongTimeout) must NOT trigger a false keepalive kill.
+	upstreamLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstreamLn.Close() //nolint:errcheck // test listener cleanup
+	go func() {
+		for {
+			c, err := upstreamLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close() //nolint:errcheck // test connection cleanup
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	relaySrv, err := relayserver.New(relayserver.Config{
+		AllowedTargetsRaw: "10.0.1.3:5433",
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp4", upstreamLn.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const serviceURI = "https://gcpg-relay-bp.run.app"
+	edgeTLS := httptest.NewTLSServer(cloudRunAuthGate(serviceURI, []string{"cid"}, relaySrv))
+	defer edgeTLS.Close()
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tok := buildTestJWT(t, auth.JWTClaims{
+			Email:         "dev@example.com",
+			EmailVerified: true,
+			Aud:           "cid",
+			Exp:           time.Now().Add(time.Hour).Unix(),
+		})
+		_ = json.MarshalWrite(w, map[string]any{"access_token": "a", "id_token": tok, "expires_in": 3600})
+	}))
+	defer tokenSrv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: tokenSrv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dialer, err := NewRelayDialer(RelayDialerConfig{
+		ServiceURI:      serviceURI,
+		CustomAudiences: []string{"cid"},
+		Creds:           creds,
+		HTTPClient:      runAppTransport(edgeTLS),
+		PingInterval:    35 * time.Millisecond,
+		PongTimeout:     45 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := dialer.Dial(context.Background(), "tcp", "10.0.1.3:5433")
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer conn.Close() //nolint:errcheck // test connection cleanup
+
+	if _, err := conn.Write([]byte("before-pause")); err != nil {
+		t.Fatalf("Write before pause failed: %v", err)
+	}
+	// Simulate client backpressure where nobody calls Read for ~260ms (> 3x ping+pong).
+	time.Sleep(260 * time.Millisecond)
+
+	buf := make([]byte, len("before-pause"))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("connection was falsely killed during client read pause: %v", err)
+	}
+	if string(buf) != "before-pause" {
+		t.Fatalf("unexpected echo after pause: %q", string(buf))
+	}
+
+	// 2. Close() against a blackholed peer must return immediately (never 10s WS handshake).
+	stalledSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		accept := computeWSAcceptKey(r.Header.Get("Sec-WebSocket-Key"))
+		raw, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer raw.Close() //nolint:errcheck // test cleanup
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+		// Never read or reply to Close frames.
+		time.Sleep(5 * time.Second)
+	}))
+	defer stalledSrv.Close()
+
+	stalledDialer, err := NewRelayDialer(RelayDialerConfig{
+		ServiceURI:      serviceURI,
+		CustomAudiences: []string{"cid"},
+		Creds:           creds,
+		HTTPClient:      runAppTransport(stalledSrv),
+		PingInterval:    time.Hour,
+		PongTimeout:     time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadConn, err := stalledDialer.Dial(context.Background(), "tcp", "10.0.1.3:5433")
+	if err != nil {
+		t.Fatalf("Dial stalledSrv failed: %v", err)
+	}
+	start := time.Now()
+	if err := deadConn.Close(); err != nil {
+		t.Fatalf("Close on stalled peer returned error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("keepaliveConn.Close blocked %v on stalled peer (expected immediate CloseNow)", elapsed)
+	}
+}
+
+func TestClassifyUpgradeErrorHTMLAndDialErr(t *testing.T) {
+	t.Parallel()
+
+	// 1. HTML GFE response extracts title instead of dumping raw HTML tags.
+	htmlResp := &http.Response{
+		StatusCode: http.StatusForbidden,
+		Header:     http.Header{"Content-Type": {"text/html; charset=UTF-8"}},
+		Body:       io.NopCloser(strings.NewReader("<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>Error</h1></body></html>")),
+	}
+	err := classifyUpgradeError(htmlResp, "10.0.1.3", "5433", errors.New("bad status"))
+	if strings.Contains(err.Error(), "<html") || strings.Contains(err.Error(), "<h1>") || !strings.Contains(err.Error(), "403 Forbidden") {
+		t.Fatalf("unexpected HTML upgrade error: %v", err)
+	}
+
+	// 2. Empty response body preserves dialErr.
+	emptyResp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+	sentinel := errors.New("tls handshake aborted")
+	err = classifyUpgradeError(emptyResp, "10.0.1.3", "5433", sentinel)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected dialErr preserved on empty body, got %v", err)
+	}
+
+	// 3. Non-4xx/5xx handshake error (e.g. HTTP 101 bad Sec-WebSocket-Accept) preserves dialErr.
+	protoResp := &http.Response{
+		StatusCode: http.StatusSwitchingProtocols,
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+	protoErr := errors.New("invalid Sec-WebSocket-Accept")
+	err = classifyUpgradeError(protoResp, "10.0.1.3", "5433", protoErr)
+	if !errors.Is(err, protoErr) {
+		t.Fatalf("expected dialErr preserved on HTTP 101 failure, got %v", err)
+	}
+}
+
+func TestAcceptBackoffProgressionAndCancellation(t *testing.T) {
+	t.Parallel()
+
+	d := nextAcceptBackoff(0)
+	if d != acceptBackoffMin {
+		t.Fatalf("first backoff = %v, want %v", d, acceptBackoffMin)
+	}
+	for range 20 {
+		d = nextAcceptBackoff(d)
+	}
+	if d != acceptBackoffMax {
+		t.Fatalf("capped backoff = %v, want %v", d, acceptBackoffMax)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if waitAcceptBackoff(ctx, context.Background(), time.Second) {
+		t.Fatal("expected waitAcceptBackoff to abort immediately on canceled ctx")
 	}
 }

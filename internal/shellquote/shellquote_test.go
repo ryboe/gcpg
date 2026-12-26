@@ -36,6 +36,17 @@ func TestSanitizeAndQuote(t *testing.T) {
 	if eq := Quote("=ls"); eq != "'=ls'" {
 		t.Fatalf("Quote(\"=ls\") = %q, want \"'=ls'\"", eq)
 	}
+
+	// FormatChmodCommand prefixes leading-'-' relative paths with "./" to prevent option injection.
+	if got := FormatChmodCommand("600", "/tmp/config.yaml"); got != "chmod 600 /tmp/config.yaml" {
+		t.Fatalf("FormatChmodCommand normal = %q", got)
+	}
+	if got := FormatChmodCommand("600", "-R"); got != "chmod 600 ./-R" {
+		t.Fatalf("FormatChmodCommand leading dash = %q, want %q", got, "chmod 600 ./-R")
+	}
+	if got := FormatChmodCommand("700", "--reference=/etc/passwd"); got != "chmod 700 ./--reference=/etc/passwd" {
+		t.Fatalf("FormatChmodCommand long flag = %q", got)
+	}
 }
 
 func TestFormatGCloudMapArgWithCommasAndSpecialChars(t *testing.T) {
@@ -77,7 +88,7 @@ func TestFormatGCloudMapArgWithCommasAndSpecialChars(t *testing.T) {
 	}
 
 	withColonAndComma, err := FormatGCloudMapArg("--database-flags", [][2]string{
-		{"log_line_prefix", "%m [%p]: a,b $(evil)\x1b[31m"},
+		{"log_line_prefix", "%m [%p]: a,b $(evil)"},
 		{"cloudsql.iam_authentication", "on"},
 	})
 	if err != nil {
@@ -86,7 +97,43 @@ func TestFormatGCloudMapArgWithCommasAndSpecialChars(t *testing.T) {
 	if !strings.HasPrefix(withColonAndComma, "--database-flags='^;^") {
 		t.Fatalf("expected fallback semicolon delimiter, got %s", withColonAndComma)
 	}
-	if strings.Contains(withColonAndComma, "\x1b") {
-		t.Fatalf("ANSI escape leaked into flag arg: %q", withColonAndComma)
+
+	// Control characters and ANSI escapes must be rejected rather than silently stripped.
+	for _, badVal := range []string{"foo\tbar", "foo\nbar", "%m\x1b[31m"} {
+		if _, err := FormatGCloudMapArg("--database-flags", [][2]string{
+			{"log_line_prefix", badVal},
+			{"cloudsql.iam_authentication", "on"},
+		}); err == nil {
+			t.Fatalf("expected error for non-lossless flag value %q", badVal)
+		}
+	}
+
+	// Multi-character delimiter boundary collision: '++' is inside value and trailing ':'
+	// would collide with '::' (joining into ':::'), so FormatGCloudMapArg must skip both.
+	allSingleDelims := ",:;|~#%@!+/?"
+	pairs := [][2]string{
+		{"log_line_prefix", allSingleDelims + "++:"},
+		{"cloudsql.iam_authentication", "on"},
+	}
+	multi, err := FormatGCloudMapArg("--database-flags", pairs)
+	if err != nil {
+		t.Fatalf("multi-char delimiter FormatGCloudMapArg failed: %v", err)
+	}
+	if strings.Contains(multi, "'^::^") || strings.Contains(multi, "'^++^") {
+		t.Fatalf("picked colliding multi-char delimiter: %s", multi)
+	}
+	// Verify round-trip extraction matches exact original pairs.
+	prefix, rest, ok := strings.Cut(multi, "='^")
+	if !ok || prefix != "--database-flags" {
+		t.Fatalf("unexpected formatted arg %s", multi)
+	}
+	delim, bodyWithQuote, ok := strings.Cut(rest, "^")
+	if !ok {
+		t.Fatalf("missing closing caret in %s", multi)
+	}
+	body := strings.TrimSuffix(bodyWithQuote, "'")
+	parts := strings.Split(body, delim)
+	if len(parts) != 2 || parts[0] != "log_line_prefix="+allSingleDelims+"++:" || parts[1] != "cloudsql.iam_authentication=on" {
+		t.Fatalf("round-trip split with delimiter %q corrupted flags: %q", delim, parts)
 	}
 }

@@ -9,10 +9,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	oneyaml "oneyaml.dev/go"
 
 	"github.com/ryboe/gcpg/internal/pgoptions"
+	"github.com/ryboe/gcpg/internal/shellquote"
 	"github.com/ryboe/gcpg/internal/uri"
 )
 
@@ -26,71 +28,117 @@ type UpdatePatch struct {
 	PGOptions       *string
 }
 
-// AddInstance adds a new instance to config.yaml losslessly, creating parent
-// directories (0700) and config.yaml (0600) if absent.
+// AddInstance adds a new instance to config.yaml losslessly under an exclusive
+// cross-process lock, creating parent directories (0700) and config.yaml (0600)
+// if absent, and refreshes l's in-memory state after writing.
 func (l *LoadedConfig) AddInstance(inst Instance) (createdFile bool, err error) {
-	if err := validateNewInstance(l.Config, inst); err != nil {
-		return false, err
-	}
+	err = withConfigLock(l.Path, func() error {
+		if err := l.reloadLocked(); err != nil {
+			return err
+		}
+		if err := validateNewInstance(l.Config, inst); err != nil {
+			return err
+		}
 
-	createdFile = !l.Exists
-	outBytes, err := buildAfterAdd(l, inst)
-	if err != nil {
-		return false, err
-	}
-	if err := writeValidatedAtomic(l.Path, outBytes); err != nil {
-		return false, err
-	}
-	return createdFile, nil
+		createdFile = !l.Exists
+		outBytes, err := buildAfterAdd(l, inst)
+		if err != nil {
+			return err
+		}
+		cfg, err := writeValidatedAtomic(l.Path, outBytes)
+		if err != nil {
+			return err
+		}
+		l.applyCommitted(cfg, outBytes)
+		return nil
+	})
+	return createdFile, err
 }
 
 // UpdateInstance updates an existing instance identified by target (friendly name
-// or connection URI), preserving comments and formatting. Returns changed=false
-// when all requested values already match.
+// or connection URI) under an exclusive cross-process lock, preserving comments
+// and formatting. Returns changed=false when all requested values already match.
 func (l *LoadedConfig) UpdateInstance(target string, patch UpdatePatch) (changed bool, updated Instance, err error) {
-	idx, cur, err := l.Config.FindByTarget(target)
-	if err != nil {
-		return false, Instance{}, err
-	}
-	next, changed, err := applyPatchValues(cur, patch)
-	if err != nil {
-		return false, Instance{}, err
-	}
-	if !changed {
-		return false, cur, nil
-	}
+	err = withConfigLock(l.Path, func() error {
+		if err := l.reloadLocked(); err != nil {
+			return err
+		}
+		idx, cur, err := l.Config.FindByTarget(target)
+		if err != nil {
+			return err
+		}
+		next, didChange, err := applyPatchValues(cur, patch)
+		if err != nil {
+			return err
+		}
+		if !didChange {
+			updated = cur
+			return nil
+		}
 
-	candidate := cloneConfig(l.Config)
-	candidate.Instances[idx] = next
-	if err := Validate(candidate); err != nil {
-		return false, Instance{}, err
-	}
+		candidate := cloneConfig(l.Config)
+		candidate.Instances[idx] = next
+		if err := Validate(candidate); err != nil {
+			return err
+		}
 
-	outBytes, err := buildAfterUpdate(l, idx, cur, next)
-	if err != nil {
-		return false, Instance{}, err
-	}
-	if err := writeValidatedAtomic(l.Path, outBytes); err != nil {
-		return false, Instance{}, err
-	}
-	return true, next, nil
+		outBytes, err := buildAfterUpdate(l, idx, cur, next)
+		if err != nil {
+			return err
+		}
+		cfg, err := writeValidatedAtomic(l.Path, outBytes)
+		if err != nil {
+			return err
+		}
+		l.applyCommitted(cfg, outBytes)
+		changed = true
+		updated = next
+		return nil
+	})
+	return changed, updated, err
 }
 
 // RemoveInstance removes the matching instance (by friendly name or connection
-// URI) losslessly from config.yaml.
+// URI) losslessly from config.yaml under an exclusive cross-process lock.
 func (l *LoadedConfig) RemoveInstance(target string) (removed Instance, err error) {
-	idx, cur, err := l.Config.FindByTarget(target)
+	err = withConfigLock(l.Path, func() error {
+		if err := l.reloadLocked(); err != nil {
+			return err
+		}
+		idx, cur, err := l.Config.FindByTarget(target)
+		if err != nil {
+			return err
+		}
+		outBytes, err := buildAfterRemove(l, idx)
+		if err != nil {
+			return err
+		}
+		cfg, err := writeValidatedAtomic(l.Path, outBytes)
+		if err != nil {
+			return err
+		}
+		l.applyCommitted(cfg, outBytes)
+		removed = cur
+		return nil
+	})
+	return removed, err
+}
+
+func (l *LoadedConfig) reloadLocked() error {
+	fresh, err := Load(l.Path)
 	if err != nil {
-		return Instance{}, err
+		return err
 	}
-	outBytes, err := buildAfterRemove(l, idx)
-	if err != nil {
-		return Instance{}, err
-	}
-	if err := writeValidatedAtomic(l.Path, outBytes); err != nil {
-		return Instance{}, err
-	}
-	return cur, nil
+	l.Exists = fresh.Exists
+	l.Config = fresh.Config
+	l.Raw = fresh.Raw
+	return nil
+}
+
+func (l *LoadedConfig) applyCommitted(cfg Config, raw []byte) {
+	l.Exists = true
+	l.Config = cfg
+	l.Raw = bytes.Clone(raw)
 }
 
 func validateNewInstance(cfg Config, inst Instance) error {
@@ -162,7 +210,7 @@ func buildAfterAdd(l *LoadedConfig, inst Instance) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if doc.Len() == 0 {
+	if doc.Len() == 0 || doc.Root().Kind() != oneyaml.MappingNode {
 		if err := doc.Set("", Config{Instances: []Instance{inst}}); err != nil {
 			return nil, fmt.Errorf("initialize config document: %w", err)
 		}
@@ -171,14 +219,14 @@ func buildAfterAdd(l *LoadedConfig, inst Instance) ([]byte, error) {
 
 	var existing []Instance
 	getErr := doc.Get("/instances", &existing)
+	if getErr != nil && !errors.Is(getErr, oneyaml.ErrNotFound) {
+		return nil, fmt.Errorf("read instances node: %w", getErr)
+	}
 	if errors.Is(getErr, oneyaml.ErrNotFound) || len(existing) == 0 {
 		if err := doc.Set("/instances", []Instance{inst}); err != nil {
 			return nil, fmt.Errorf("set instances: %w", err)
 		}
 		return ensureTrailingNewline(doc.Bytes()), nil
-	}
-	if getErr != nil {
-		return nil, fmt.Errorf("read instances node: %w", getErr)
 	}
 	if err := doc.Apply(oneyaml.PatchAdd("/instances/-", inst)); err != nil {
 		return nil, fmt.Errorf("append instance: %w", err)
@@ -275,19 +323,20 @@ func cloneConfig(cfg Config) Config {
 	return out
 }
 
-func writeValidatedAtomic(path string, data []byte) error {
-	if _, err := ParseAndValidate(data); err != nil {
-		return fmt.Errorf("refusing to write invalid config: %w", err)
+func writeValidatedAtomic(path string, data []byte) (Config, error) {
+	cfg, err := ParseAndValidate(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("refusing to write invalid config: %w", err)
 	}
 
 	dir := filepath.Dir(path)
 	if err := ensureSecureDir(dir); err != nil {
-		return err
+		return Config{}, err
 	}
 
 	tmp, err := os.CreateTemp(dir, ".gcpg-config-*.yaml")
 	if err != nil {
-		return fmt.Errorf("create temp config file: %w", err)
+		return Config{}, fmt.Errorf("create temp config file: %w", err)
 	}
 	tmpPath := tmp.Name()
 	success := false
@@ -299,34 +348,108 @@ func writeValidatedAtomic(path string, data []byte) error {
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("chmod temp config file: %w", err)
+		return Config{}, fmt.Errorf("chmod temp config file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("write temp config file: %w", err)
+		return Config{}, fmt.Errorf("write temp config file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("sync temp config file: %w", err)
+		return Config{}, fmt.Errorf("sync temp config file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config file: %w", err)
+		return Config{}, fmt.Errorf("close temp config file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename temp config file: %w", err)
+		return Config{}, fmt.Errorf("rename temp config file: %w", err)
 	}
 	success = true
-	return nil
+	return cfg, nil
 }
 
 func ensureSecureDir(dir string) error {
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-			return fmt.Errorf("create config directory %s: %w", dir, mkErr)
+			return fmt.Errorf("create config directory %s: %w", shellquote.Sanitize(dir), mkErr)
 		}
-		return nil
 	}
 	return validateParentDir(dir)
+}
+
+func withConfigLock(path string, fn func() error) error {
+	dir := filepath.Dir(path)
+	if err := ensureSecureDir(dir); err != nil {
+		return err
+	}
+	root, err := openSecureParentDir(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = root.Close()
+	}()
+
+	lockName := "." + filepath.Base(path) + ".lock"
+	lockFile, err := openLockFileInRoot(root, lockName)
+	if err != nil {
+		return fmt.Errorf("open config lock file %s: %w", shellquote.Sanitize(filepath.Join(dir, lockName)), err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	info, err := lockFile.Stat()
+	if err != nil {
+		return fmt.Errorf("stat config lock file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("config lock path %s is not a regular file", shellquote.Sanitize(filepath.Join(dir, lockName)))
+	}
+	if err := checkOwnerUID(info, filepath.Join(dir, lockName), false); err != nil {
+		return err
+	}
+	if err := flockExclusive(int(lockFile.Fd())); err != nil {
+		return fmt.Errorf("acquire config lock %s: %w", shellquote.Sanitize(filepath.Join(dir, lockName)), err)
+	}
+	return fn()
+}
+
+func openLockFileInRoot(root *os.Root, lockName string) (*os.File, error) {
+	// Avoid calling openat(O_CREAT|O_NOFOLLOW) without O_EXCL concurrently:
+	// macOS XNU can return spurious ENOENT when two threads/processes race to
+	// create the same file via O_CREAT|O_NOFOLLOW (Go issue #83476).
+	const maxAttempts = 8
+	var lastErr error
+	for range maxAttempts {
+		f, err := root.OpenFile(lockName, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		f, createErr := root.OpenFile(lockName, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+		if createErr == nil {
+			return f, nil
+		}
+		if errors.Is(createErr, os.ErrExist) {
+			lastErr = createErr
+			continue
+		}
+		return nil, createErr
+	}
+	return nil, lastErr
+}
+
+func flockExclusive(fd int) error {
+	for {
+		err := syscall.Flock(fd, syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 // FindConflict reports whether adding cand conflicts with an existing instance

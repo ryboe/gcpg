@@ -88,22 +88,38 @@ func validateGUCKey(key string) error {
 	if isReservedStartupKey(key) {
 		return fmt.Errorf("pg_options cannot override reserved PostgreSQL startup parameter %q", key)
 	}
-	if !isGUCStartChar(key[0]) {
-		return fmt.Errorf("invalid pg_options key %q: must start with an ASCII letter or underscore", key)
-	}
-	for i := 1; i < len(key); i++ {
-		if !isGUCBodyChar(key[i]) {
-			return fmt.Errorf("invalid pg_options key %q: contains invalid character %q", key, key[i])
-		}
-	}
 	if key[len(key)-1] == '.' {
 		return fmt.Errorf("invalid pg_options key %q: cannot end with '.'", key)
+	}
+	if strings.Count(key, ".") > 1 {
+		return fmt.Errorf("invalid pg_options key %q: at most one '.' qualifier is allowed", key)
+	}
+	for seg := range strings.SplitSeq(key, ".") {
+		if err := validateGUCSegment(key, seg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateGUCSegment(fullKey, seg string) error {
+	if seg == "" || !isGUCStartChar(seg[0]) {
+		return fmt.Errorf("invalid pg_options key %q: each identifier segment must start with an ASCII letter or underscore", fullKey)
+	}
+	for i := 1; i < len(seg); i++ {
+		if !isGUCIdentChar(seg[i]) {
+			return fmt.Errorf("invalid pg_options key %q: contains invalid character %q", fullKey, seg[i])
+		}
 	}
 	return nil
 }
 
 func isReservedStartupKey(key string) bool {
-	switch strings.ToLower(key) {
+	lower := strings.ToLower(key)
+	if strings.HasPrefix(lower, "_pq_.") {
+		return true
+	}
+	switch lower {
 	case "user", "database", "options", "replication":
 		return true
 	default:
@@ -115,8 +131,8 @@ func isGUCStartChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }
 
-func isGUCBodyChar(c byte) bool {
-	return isGUCStartChar(c) || (c >= '0' && c <= '9') || c == '.' || c == '-'
+func isGUCIdentChar(c byte) bool {
+	return isGUCStartChar(c) || (c >= '0' && c <= '9')
 }
 
 func splitTokens(raw string) ([]string, error) {

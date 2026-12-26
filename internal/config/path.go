@@ -24,7 +24,9 @@ func resolvePath(explicitFlag string, getenv func(string) string, userHome func(
 		if err != nil {
 			return "", err
 		}
-		return filepath.Join(base, "gcpg", "config.yaml"), nil
+		if filepath.IsAbs(base) {
+			return filepath.Join(base, "gcpg", "config.yaml"), nil
+		}
 	}
 	home, err := userHome()
 	if err != nil {

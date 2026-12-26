@@ -20,6 +20,8 @@ const (
 	// plus 10s relay DB TCP dial and connector mTLS handshake.
 	DefaultUpstreamDialTimeout = 45 * time.Second
 	localDrainGraceTimeout     = 2 * time.Second
+	acceptBackoffMin           = 5 * time.Millisecond
+	acceptBackoffMax           = 1 * time.Second
 )
 
 // UpstreamDialFunc opens an end-to-end mTLS database connection.
@@ -137,6 +139,7 @@ func (p *LocalProxy) Serve(ctx context.Context) {
 		}
 	}()
 
+	var tempDelay time.Duration
 	for {
 		conn, err := p.listener.AcceptTCP()
 		if err != nil {
@@ -144,11 +147,40 @@ func (p *LocalProxy) Serve(ctx context.Context) {
 				return
 			}
 			p.reportError(fmt.Errorf("accept local connection: %w", err))
+			tempDelay = nextAcceptBackoff(tempDelay)
+			if !waitAcceptBackoff(ctx, p.closeCtx, tempDelay) {
+				return
+			}
 			continue
 		}
+		tempDelay = 0
 		p.connWG.Go(func() {
 			p.handleConn(ctx, conn)
 		})
+	}
+}
+
+func nextAcceptBackoff(cur time.Duration) time.Duration {
+	if cur <= 0 {
+		return acceptBackoffMin
+	}
+	next := cur * 2
+	if next > acceptBackoffMax {
+		return acceptBackoffMax
+	}
+	return next
+}
+
+func waitAcceptBackoff(ctx, closeCtx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-closeCtx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -164,9 +196,7 @@ func (p *LocalProxy) Close() error {
 
 	p.closeCancel()
 	err := p.listener.Close()
-	for _, c := range conns {
-		_ = c.Close()
-	}
+	closeConnsConcurrently(conns)
 	if waitServe {
 		<-p.serveDone
 	}
@@ -175,6 +205,16 @@ func (p *LocalProxy) Close() error {
 		return nil
 	}
 	return err
+}
+
+func closeConnsConcurrently(conns []net.Conn) {
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Go(func() {
+			_ = c.Close()
+		})
+	}
+	wg.Wait()
 }
 
 func (p *LocalProxy) isClosed() bool {
