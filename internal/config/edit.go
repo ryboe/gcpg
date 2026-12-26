@@ -32,6 +32,7 @@ type UpdatePatch struct {
 // cross-process lock, creating parent directories (0700) and config.yaml (0600)
 // if absent, and refreshes l's in-memory state after writing.
 func (l *LoadedConfig) AddInstance(inst Instance) (createdFile bool, err error) {
+	inst = normalizeInstance(inst)
 	err = withConfigLock(l.Path, func() error {
 		if err := l.reloadLocked(); err != nil {
 			return err
@@ -139,6 +140,13 @@ func (l *LoadedConfig) applyCommitted(cfg Config, raw []byte) {
 	l.Exists = true
 	l.Config = cfg
 	l.Raw = bytes.Clone(raw)
+}
+
+func normalizeInstance(inst Instance) Instance {
+	if inst.DefaultDBName == DefaultDBName {
+		inst.DefaultDBName = ""
+	}
+	return inst
 }
 
 func validateNewInstance(cfg Config, inst Instance) error {

@@ -272,24 +272,25 @@ done
 
 ## CLI Reference
 
-| Command                                                                | Description                                                                                                                                          |
-| :--------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gcpg config add <name> --connection-uri=<uri> [...]`                  | Add a Cloud SQL or AlloyDB PostgreSQL target (`--db-name`, `--credentials-path`, `--pg-options`) to `~/.config/gcpg/config.yaml`                     |
-| `gcpg config update <name> [...]`                                      | Update an existing target in `config.yaml` (preserves YAML comments/formatting)                                                                      |
-| `gcpg config remove <name> [--if-exists]`                              | Remove a target from `config.yaml` (`--if-exists` succeeds as a no-op if absent)                                                                     |
-| `gcpg config list [--json]`                                            | List configured targets                                                                                                                              |
-| `gcpg status [target] [--json]`                                        | Run all 5 preflight checks (`credentials`, `database`, `relay`, `firewalls`, `iam`) with copy-pasteable fix commands                                 |
-| `gcpg connect <target> [--db-name=<db>] [--pg-options=...] [-- <cmd>]` | Start an ephemeral local proxy and launch `psql` (or `<cmd>`) with isolated `PG*` env vars and injected `pg_options`                                 |
-| `gcpg proxy <target> [--port=<port>] [--db-name=<db>] [--pg-options]`  | Run a persistent local `127.0.0.1` proxy on a deterministic per-target port (20000-31999) for GUI clients (enforces IAM user & `pg_options` locally) |
-| `gcpg relay create <target> [--subnet=<s>] [--image=<ref@sha256:...>]` | Idempotently provision/reconcile the Cloud Run relay, zero-role SA, and scoped dual-stack VPC egress firewalls                                       |
-| `gcpg relay list [--project=<p>] [--json]`                             | List `managed-by=gcpg` relays                                                                                                                        |
-| `gcpg relay status <target> [--json]`                                  | Inspect relay image pin, `customAudiences`, `GCPG_ALLOWED_TARGETS`, firewalls, and shadowing rules                                                   |
-| `gcpg relay destroy <target> [--force]`                                | Idempotently destroy a relay (confirms unless `--force`, warns if shared) and prune/delete VPC firewalls while retaining SA                          |
+| Command                                                                                 | Description                                                                                                                                          |
+| :-------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gcpg config add <name> --connection-uri=<uri> [...]`                                   | Add a Cloud SQL or AlloyDB PostgreSQL target (`--db-name`, `--credentials-path`, `--pg-options`) to `~/.config/gcpg/config.yaml`                     |
+| `gcpg config update <target> [...]`                                                     | Update an existing target (friendly name or URI) in `config.yaml` (preserves YAML comments/formatting)                                               |
+| `gcpg config remove <target> [--if-exists]`                                             | Remove a target (friendly name or URI) from `config.yaml` (`--if-exists` succeeds as a no-op if absent)                                              |
+| `gcpg config list [--json]`                                                             | List configured targets and their deterministic proxy ports                                                                                          |
+| `gcpg status [target] [--json]`                                                         | Run all 5 preflight checks (`credentials`, `database`, `relay`, `firewalls`, `iam`) with deduplicated copy-pasteable fix commands                    |
+| `gcpg connect <target> [--db-name=<db>] [--pg-options=<opts>] [-- <cmd>]`               | Start an ephemeral local proxy and launch `psql` (or `<cmd>`) with isolated `PG*` env vars (`--pg-options=""` clears configured `pg_options`)        |
+| `gcpg proxy <target> [--port=<port>] [--db-name=<db>] [--pg-options=<opts>]`            | Run a persistent local `127.0.0.1` proxy on a deterministic per-target port (20000-31999) for GUI clients (enforces IAM user & `pg_options` locally) |
+| `gcpg relay create <target> [--vpc=<v>] [--subnet=<s>] [--image=<ref@sha256:...>]`      | Idempotently provision/reconcile the Cloud Run relay, zero-role SA, and scoped dual-stack VPC egress firewalls                                       |
+| `gcpg relay list [--project=<p>] [--json]`                                              | List `managed-by=gcpg` relays                                                                                                                        |
+| `gcpg relay status [<target> \| --project=<p> --region=<r> --vpc=<v>] [--json]`         | Inspect relay image pin, `customAudiences`, `GCPG_ALLOWED_TARGETS`, firewalls, and shadowing rules (supports orphaned relays by VPC)                 |
+| `gcpg relay destroy [<target> \| --project=<p> --region=<r> --vpc=<v>] [--force]`       | Idempotently destroy a relay (confirms unless `--force`, warns if shared) and prune/delete VPC firewalls while retaining SA                          |
 
 > **Note on `pg_options` (e.g. `default_transaction_read_only=on`):** `pg_options`
 > accepts space-separated PostgreSQL GUC `key=value` pairs (without `-c` flags)
 > and injects them into the `StartupMessage` for both `gcpg connect` and
-> `gcpg proxy`. Setting `default_transaction_read_only=on` is a **guardrail
+> `gcpg proxy` (pass `--pg-options=""` to clear configured options for a single
+> session). Setting `default_transaction_read_only=on` is a **guardrail
 > against accidental writes**, not hard access control—a user whose PostgreSQL
 > role has write privileges can still run `SET default_transaction_read_only = off;`
 > inside a session. For strict read-only access, enforce it with a read-only
@@ -304,23 +305,37 @@ done
 Supported targets: Apple Silicon macOS (`darwin/arm64`, M1+ via
 `GOARM64=v8.4,crypto`) and Linux (`linux/amd64`, `linux/arm64`).
 
+Source builds embed an unset placeholder relay image digest by default; either
+stamp a digest-pinned image via `-ldflags="-X main.relayImage=<repo>@sha256:<64-hex>"`
+or pass `--image=<repo>@sha256:<64-hex>` when running `gcpg relay create`.
+
 ```bash
+RELAY_IMAGE="ghcr.io/ryboe/gcpg-relay@sha256:<64-hex>"
+
 # macOS (Apple Silicon)
-GOOS=darwin GOARCH=arm64 GOARM64=v8.4,crypto go build -o gcpg ./cmd/gcpg
+GOOS=darwin GOARCH=arm64 GOARM64=v8.4,crypto go build -ldflags="-X main.relayImage=${RELAY_IMAGE}" -o gcpg ./cmd/gcpg
 
 # Linux (amd64)
 # use GOAMD64=v3 for Haswell/Zen 1+ or GOAMD64=v4 for Skylake-X/Zen 4+
-GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -o gcpg ./cmd/gcpg
+GOOS=linux GOARCH=amd64 GOAMD64=v2 go build -ldflags="-X main.relayImage=${RELAY_IMAGE}" -o gcpg ./cmd/gcpg
 
 # Linux (arm64)
-GOOS=linux GOARCH=arm64 go build -o gcpg ./cmd/gcpg
+GOOS=linux GOARCH=arm64 go build -ldflags="-X main.relayImage=${RELAY_IMAGE}" -o gcpg ./cmd/gcpg
 ```
 
 ### Build Relay Image From Source
 
+`Dockerfile` compiles `cmd/gcpg-relay` directly inside its multi-stage builder
+image and copies only the static binary into `FROM scratch`. Push the image to
+Artifact Registry (or GHCR) and use its immutable `@sha256:` digest with
+`gcpg relay create --image`:
+
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -trimpath -o gcpg-relay ./cmd/gcpg-relay
-docker image build --platform linux/amd64 -t <region>-docker.pkg.dev/<project>/gcpg/gcpg-relay:<tag> .
+IMAGE_TAG="<region>-docker.pkg.dev/<project>/gcpg/gcpg-relay:v0.0.1"
+docker image build --platform linux/amd64 -t "${IMAGE_TAG}" .
+docker push "${IMAGE_TAG}"
+DIGEST_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_TAG}")"
+gcpg relay create <target> --image="${DIGEST_REF}"
 ```
 
 ### Testing, Static Analysis, and Linting

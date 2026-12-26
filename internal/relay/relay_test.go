@@ -1449,3 +1449,32 @@ func TestPerformanceOptimizationsReconcileWildcardAndRegionCancel(t *testing.T) 
 		t.Fatalf("expected sibling cancellation to skip remaining regions, started %d/%d", got, len(locs))
 	}
 }
+
+func TestFirewallCIDRCanonicalizationAndIs4In6Rejection(t *testing.T) {
+	t.Parallel()
+
+	plan := PlanFirewalls("proj-1", "vpc-1", []string{"10.0.1.3/32"}, []string{"fd20::1/128"})
+
+	// Non-shortened uppercase IPv6 CIDRs from GCP must match canonical plan without false drift.
+	nonCanonDenyV6 := plan.DenyIPv6
+	nonCanonDenyV6.DestinationRanges = []string{"0:0:0:0:0:0:0:0/0"}
+	if !FirewallMatches(nonCanonDenyV6, plan.DenyIPv6, "proj-1", "12345", "vpc-1") {
+		t.Fatal("FirewallMatches failed to canonicalize equivalent IPv6 deny CIDR 0:0:0:0:0:0:0:0/0 vs ::/0")
+	}
+	if probs := ValidateDenyFirewall(nonCanonDenyV6, plan.DenyIPv6, "proj-1", "12345", "vpc-1"); len(probs) != 0 {
+		t.Fatalf("ValidateDenyFirewall rejected equivalent IPv6 deny CIDR: %v", probs)
+	}
+
+	nonCanonAllowV6 := *plan.AllowIPv6
+	nonCanonAllowV6.DestinationRanges = []string{"FD20:0000:0000:0000:0000:0000:0000:0001/128"}
+	if !FirewallMatches(nonCanonAllowV6, *plan.AllowIPv6, "proj-1", "12345", "vpc-1") {
+		t.Fatal("FirewallMatches failed to canonicalize equivalent IPv6 allow CIDR")
+	}
+
+	// IPv4-mapped IPv6 destination CIDRs (::ffff:10.0.1.3/128) must be rejected by ValidateAllowFirewall.
+	mappedV6 := *plan.AllowIPv6
+	mappedV6.DestinationRanges = []string{"::ffff:10.0.1.3/128"}
+	if probs := ValidateAllowFirewall(mappedV6, "proj-1", "12345", "vpc-1", true, nil); len(probs) == 0 || !strings.Contains(strings.Join(probs, ";"), "IPv4-mapped IPv6") {
+		t.Fatalf("expected ValidateAllowFirewall to reject IPv4-mapped IPv6 CIDR, got %v", probs)
+	}
+}

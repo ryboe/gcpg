@@ -273,7 +273,7 @@ func sanitizeList(items []string, sep string) string {
 // matches desired VPC network, direction, priority, target tags, destination CIDR, and rules.
 func ValidateDenyFirewall(existing, desired gcp.Firewall, project, projNum, vpc string) []string {
 	problems := validateCommonFirewallFields(existing, project, projNum, vpc, desired.Direction, desired.Priority, desired.TargetTags)
-	if !slices.Equal(dedupSorted(existing.DestinationRanges), dedupSorted(desired.DestinationRanges)) {
+	if !slices.Equal(canonicalDestinationRanges(existing.DestinationRanges), canonicalDestinationRanges(desired.DestinationRanges)) {
 		problems = append(problems, fmt.Sprintf("destinationRanges [%s] (expected %v)", sanitizeList(existing.DestinationRanges, ", "), desired.DestinationRanges))
 	}
 	if len(existing.Allowed) > 0 || !equalFirewallRuleLists(existing.Denied, desired.Denied) {
@@ -329,6 +329,10 @@ func validateHostScopedDestinationRanges(ranges []string, ipv6 bool) (map[netip.
 		p, err := netip.ParsePrefix(raw)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("invalid destination CIDR %q", shellquote.Sanitize(raw)))
+			continue
+		}
+		if p.Addr().Is4In6() {
+			problems = append(problems, fmt.Sprintf("invalid IPv4-mapped IPv6 destination CIDR %q", shellquote.Sanitize(raw)))
 			continue
 		}
 		wrongFamily := (ipv6 && !p.Addr().Is6()) || (!ipv6 && !p.Addr().Is4())

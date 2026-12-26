@@ -126,7 +126,7 @@ func resolveProxyPort(explicitPort *int, rt config.ResolvedTarget, dbName, canon
 	if explicitPort != nil {
 		return *explicitPort
 	}
-	return tunnel.DefaultProxyPort(rt.URI.String(), dbName, rt.CredentialsPath, canonPGOpts)
+	return tunnel.DefaultProxyPort(rt.URI.String(), dbName, config.CanonicalCredentialsPath(rt.CredentialsPath), canonPGOpts)
 }
 
 func formatProxyTarget(rt config.ResolvedTarget) string {
@@ -268,6 +268,10 @@ func validateTargetConnectable(dt relay.DiscoveredTarget, rt config.ResolvedTarg
 		return fmt.Errorf("database %q is in state %q (expected RUNNABLE/READY); ensure the instance is running before connecting",
 			label, shellquote.Sanitize(dt.State))
 	}
+	if len(dt.PrivateIPs) == 0 {
+		return fmt.Errorf("database %q has no discovered private or PSC endpoint IP; inspect connectivity with `gcpg status %s`",
+			label, shellquote.Quote(label))
+	}
 	if !dt.IAMAuthEnabled {
 		replicaNote := ""
 		if dt.Target.Type == uri.TypeCloudSQL {
@@ -286,30 +290,43 @@ func validateTargetConnectable(dt relay.DiscoveredTarget, rt config.ResolvedTarg
 
 func resolveAndVerifyRelay(ctx context.Context, client *gcp.Client, creds *auth.Credentials, dt relay.DiscoveredTarget, rt config.ResolvedTarget) (gcp.CloudRunService, error) {
 	serviceID := relay.ServiceName(dt.VPC)
+	targetLabel := targetCLIArg(rt)
 	svc, err := client.GetCloudRunService(ctx, dt.Target.Project, dt.Target.Region, serviceID)
 	if err != nil {
 		if gcp.IsNotFound(err) {
 			return gcp.CloudRunService{}, fmt.Errorf("relay %q not found in %s/%s; create it first with:\n  %s",
-				serviceID, dt.Target.Project, dt.Target.Region, gcp.RelayCreateCommand(targetCLIArg(rt)))
+				serviceID, dt.Target.Project, dt.Target.Region, gcp.RelayCreateCommand(targetLabel))
 		}
 		return gcp.CloudRunService{}, fmt.Errorf("fetch Cloud Run relay %s: %w", serviceID, err)
 	}
+	if !svc.TerminalCondition.IsReady() {
+		msg := "not ready"
+		if svc.TerminalCondition != nil && svc.TerminalCondition.Message != "" {
+			msg = svc.TerminalCondition.Message
+		}
+		return gcp.CloudRunService{}, fmt.Errorf("relay %q is not ready (%s); inspect with `gcpg relay status %s` or reconcile with:\n  %s",
+			serviceID, shellquote.Sanitize(msg), shellquote.Quote(targetLabel), gcp.RelayCreateCommand(targetLabel))
+	}
+	if _, err := auth.ValidateRelayURI(svc.URI); err != nil {
+		return gcp.CloudRunService{}, fmt.Errorf("relay %q has invalid service URI: %w; inspect with `gcpg relay status %s`",
+			serviceID, err, shellquote.Quote(targetLabel))
+	}
 	if svc.InvokerIAMDisabled {
 		return gcp.CloudRunService{}, fmt.Errorf("refusing to connect through relay %q because invokerIamDisabled is true; reconcile with:\n  %s",
-			serviceID, gcp.RelayCreateCommand(targetCLIArg(rt)))
+			serviceID, gcp.RelayCreateCommand(targetLabel))
 	}
 	if trafficIssue := relay.AuditServiceTraffic(svc); trafficIssue != "" {
 		return gcp.CloudRunService{}, fmt.Errorf("refusing to connect through relay %q because %s; reconcile with:\n  %s",
-			serviceID, trafficIssue, gcp.RelayCreateCommand(targetCLIArg(rt)))
+			serviceID, trafficIssue, gcp.RelayCreateCommand(targetLabel))
 	}
 	if missing := findMissingTargetEndpoints(relay.ParseServiceAllowedTargets(&svc), dt); len(missing) > 0 {
 		return gcp.CloudRunService{}, fmt.Errorf("relay %q GCPG_ALLOWED_TARGETS is missing %s; reconcile with:\n  %s",
-			serviceID, sanitizeJoin(missing, ", "), gcp.RelayCreateCommand(targetCLIArg(rt)))
+			serviceID, sanitizeJoin(missing, ", "), gcp.RelayCreateCommand(targetLabel))
 	}
 	// Verify OIDC id_token upfront so missing customAudiences fails fast with remediation.
 	if _, err := creds.RelayIDToken(ctx, svc.URI, svc.CustomAudiences); err != nil {
 		if errors.Is(err, auth.ErrAudienceMismatch) {
-			return gcp.CloudRunService{}, fmt.Errorf("%w\nReconcile relay customAudiences with:\n  %s", err, gcp.RelayCreateCommand(targetCLIArg(rt)))
+			return gcp.CloudRunService{}, fmt.Errorf("%w\nReconcile relay customAudiences with:\n  %s", err, gcp.RelayCreateCommand(targetLabel))
 		}
 		return gcp.CloudRunService{}, err
 	}

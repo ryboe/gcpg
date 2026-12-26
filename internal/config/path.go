@@ -40,6 +40,20 @@ func ExpandHome(path string) (string, error) {
 	return expandHome(path, os.UserHomeDir)
 }
 
+// CanonicalCredentialsPath returns a normalized path for config uniqueness
+// checks and deterministic proxy port derivation, expanding leading "~"/"~/"
+// and applying filepath.Clean. Empty input returns "".
+func CanonicalCredentialsPath(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	expanded, err := ExpandHome(raw)
+	if err != nil {
+		return filepath.Clean(raw)
+	}
+	return filepath.Clean(expanded)
+}
+
 func expandHome(path string, userHome func() (string, error)) (string, error) {
 	if path == "~" {
 		return userHome()

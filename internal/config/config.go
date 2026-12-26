@@ -39,7 +39,7 @@ func makeInstanceEndpointKey(canonURI string, inst Instance) instanceEndpointKey
 	return instanceEndpointKey{
 		ConnectionURI:   canonURI,
 		DefaultDBName:   inst.EffectiveDBName(),
-		CredentialsPath: inst.CredentialsPath,
+		CredentialsPath: CanonicalCredentialsPath(inst.CredentialsPath),
 		PGOptions:       canonOpts,
 	}
 }
@@ -136,7 +136,7 @@ func ParseAndValidate(data []byte) (Config, error) {
 // Validate checks semantic invariants across the entire Config upfront.
 func Validate(cfg Config) error {
 	if cfg.DefaultPostgresClient != "" {
-		if err := validateNonBlankNoNUL("default_postgres_client", cfg.DefaultPostgresClient); err != nil {
+		if err := validateConfigString("default_postgres_client", cfg.DefaultPostgresClient); err != nil {
 			return err
 		}
 	}
@@ -172,17 +172,17 @@ func validateInstance(idx int, inst Instance, seenNames map[string]struct{}, see
 	canonURI := parsed.String()
 
 	if inst.DefaultDBName != "" {
-		if err := validateNonBlankNoNUL("default_db_name", inst.DefaultDBName); err != nil {
+		if err := validateConfigString("default_db_name", inst.DefaultDBName); err != nil {
 			return fmt.Errorf("instances[%d]: %w", idx, err)
 		}
 	}
 	if inst.CredentialsPath != "" {
-		if err := validateNonBlankNoNUL("credentials_path", inst.CredentialsPath); err != nil {
+		if err := validateConfigString("credentials_path", inst.CredentialsPath); err != nil {
 			return fmt.Errorf("instances[%d]: %w", idx, err)
 		}
 	}
 	if inst.PGOptions != "" {
-		if err := validateNonBlankNoNUL("pg_options", inst.PGOptions); err != nil {
+		if err := validateConfigString("pg_options", inst.PGOptions); err != nil {
 			return fmt.Errorf("instances[%d]: %w", idx, err)
 		}
 		if _, err := pgoptions.Parse(inst.PGOptions); err != nil {
@@ -199,12 +199,21 @@ func validateInstance(idx int, inst Instance, seenNames map[string]struct{}, see
 	return nil
 }
 
-func validateNonBlankNoNUL(field, val string) error {
+func validateConfigString(field, val string) error {
 	if strings.TrimSpace(val) == "" {
 		return fmt.Errorf("%s cannot be whitespace-only", field)
 	}
-	if strings.ContainsRune(val, '\x00') {
-		return fmt.Errorf("%s cannot contain NUL bytes", field)
+	if strings.TrimSpace(val) != val {
+		return fmt.Errorf("%s cannot have leading or trailing whitespace", field)
+	}
+	for i := range len(val) {
+		c := val[i]
+		if c == '\x00' {
+			return fmt.Errorf("%s cannot contain NUL bytes", field)
+		}
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("%s cannot contain control characters or newlines", field)
+		}
 	}
 	return nil
 }
