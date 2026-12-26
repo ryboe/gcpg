@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -29,9 +31,33 @@ type Config struct {
 	AllowedTargetsRaw string
 	DialTimeout       time.Duration
 	KeepAlive         time.Duration
+	// Logger receives structured operational logs (defaults to Cloud Logging
+	// JSON on os.Stderr when nil).
+	Logger *slog.Logger
 	// DialContext overrides upstream dialing for in-process tests only.
 	// Production callers leave this nil so SafeDialContext is always used.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// NewCloudLoggingLogger creates a structured JSON slog.Logger whose keys
+// (severity, message, time) map natively to Google Cloud Logging on Cloud Run.
+func NewCloudLoggingLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{
+		ReplaceAttr: replaceCloudLoggingAttr,
+	}))
+}
+
+func replaceCloudLoggingAttr(_ []string, a slog.Attr) slog.Attr {
+	switch a.Key {
+	case slog.MessageKey:
+		a.Key = "message"
+	case slog.LevelKey:
+		a.Key = "severity"
+		if lvl, ok := a.Value.Any().(slog.Level); ok && lvl == slog.LevelWarn {
+			a.Value = slog.StringValue("WARNING")
+		}
+	}
+	return a
 }
 
 type activeTunnel struct {
@@ -45,6 +71,7 @@ type Server struct {
 	allowed     map[string]struct{}
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	dialTimeout time.Duration
+	logger      *slog.Logger
 	mux         *http.ServeMux
 	dialBaseCtx context.Context
 	dialCancel  context.CancelFunc
@@ -76,12 +103,18 @@ func New(cfg Config) (*Server, error) {
 		dialFn = newSafeDialer(dialTimeout, keepAlive, extractAllowedIPsByPort(allowed)).DialContext
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = NewCloudLoggingLogger(os.Stderr)
+	}
+
 	dialBaseCtx, dialCancel := context.WithCancel(context.Background())
 
 	s := &Server{
 		allowed:     allowed,
 		dialContext: dialFn,
 		dialTimeout: dialTimeout,
+		logger:      logger,
 		mux:         http.NewServeMux(),
 		dialBaseCtx: dialBaseCtx,
 		dialCancel:  dialCancel,
@@ -250,6 +283,9 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	if len(s.allowed) == 0 {
+		s.logger.Error("relay misconfigured: GCPG_ALLOWED_TARGETS is empty",
+			slog.Int("status", http.StatusInternalServerError),
+		)
 		http.Error(w, "relay misconfigured: GCPG_ALLOWED_TARGETS is empty", http.StatusInternalServerError)
 		return
 	}
@@ -263,6 +299,10 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.isAllowedTarget(target) {
+		s.logger.Warn("tunnel target rejected by allowlist",
+			slog.String("target", target),
+			slog.Int("status", http.StatusForbidden),
+		)
 		http.Error(w, "target is not in GCPG_ALLOWED_TARGETS", http.StatusForbidden)
 		return
 	}
@@ -273,13 +313,17 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 
 	upstream, err := s.dialUpstream(r.Context(), target)
 	if err != nil {
-		writeDialError(w, err)
+		s.writeDialError(w, target, err)
 		return
 	}
 
 	// Strict default Origin verification prevents CSWSH (never InsecureSkipVerify).
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
+		s.logger.Warn("websocket upgrade failed",
+			slog.String("target", target),
+			slog.String("error", err.Error()),
+		)
 		_ = upstream.Close()
 		return
 	}
@@ -358,11 +402,21 @@ func (s *Server) dialUpstream(ctx context.Context, target string) (net.Conn, err
 	return s.dialContext(dialCtx, "tcp", target)
 }
 
-func writeDialError(w http.ResponseWriter, err error) {
+func (s *Server) writeDialError(w http.ResponseWriter, target string, err error) {
 	if errors.Is(err, ErrBlockedIP) {
+		s.logger.Warn("upstream dial blocked by SSRF policy",
+			slog.String("target", target),
+			slog.Int("status", http.StatusForbidden),
+			slog.String("error", err.Error()),
+		)
 		http.Error(w, "destination IP blocked by SSRF policy", http.StatusForbidden)
 		return
 	}
+	s.logger.Error("upstream database dial failed",
+		slog.String("target", target),
+		slog.Int("status", http.StatusBadGateway),
+		slog.String("error", err.Error()),
+	)
 	http.Error(w, "upstream database unreachable", http.StatusBadGateway)
 }
 

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,9 +27,13 @@ const (
 	DefaultIAMBaseURL      = "https://iam.googleapis.com"
 	DefaultCRMBaseURL      = "https://cloudresourcemanager.googleapis.com"
 
-	maxAPIResponseBytes = 16 << 20 // 16 MiB bound on control-plane JSON bodies.
-	defaultPollInterval = 1500 * time.Millisecond
-	defaultLROTimeout   = 5 * time.Minute
+	maxAPIResponseBytes   = 16 << 20 // 16 MiB bound on control-plane JSON bodies.
+	defaultPollInterval   = 1500 * time.Millisecond
+	defaultLROTimeout     = 5 * time.Minute
+	defaultRetryBaseDelay = 250 * time.Millisecond
+	maxRetryDelay         = 4 * time.Second
+	maxRetryAfterDelay    = 10 * time.Second
+	maxTransientAttempts  = 4
 )
 
 // Endpoints holds base URLs for every GCP REST API used by gcpg.
@@ -53,17 +59,19 @@ func defaultEndpoints() Endpoints {
 
 // ClientOptions configures a GCP REST Client (primarily for offline tests).
 type ClientOptions struct {
-	Endpoints    Endpoints
-	HTTPClient   *http.Client
-	PollInterval time.Duration
+	Endpoints      Endpoints
+	HTTPClient     *http.Client
+	PollInterval   time.Duration
+	RetryBaseDelay time.Duration
 }
 
 // Client is a thin net/http + encoding/json/v2 REST client for GCP APIs.
 type Client struct {
-	creds        *auth.Credentials
-	endpoints    Endpoints
-	httpClient   *http.Client
-	pollInterval time.Duration
+	creds          *auth.Credentials
+	endpoints      Endpoints
+	httpClient     *http.Client
+	pollInterval   time.Duration
+	retryBaseDelay time.Duration
 }
 
 // NewClient constructs a GCP REST client backed by creds.
@@ -77,11 +85,20 @@ func NewClient(creds *auth.Credentials, opts ClientOptions) *Client {
 	if poll <= 0 {
 		poll = defaultPollInterval
 	}
+	retryBase := opts.RetryBaseDelay
+	if retryBase <= 0 {
+		if opts.PollInterval > 0 && opts.PollInterval < defaultRetryBaseDelay {
+			retryBase = opts.PollInterval
+		} else {
+			retryBase = defaultRetryBaseDelay
+		}
+	}
 	return &Client{
-		creds:        creds,
-		endpoints:    ep,
-		httpClient:   httpClient,
-		pollInterval: poll,
+		creds:          creds,
+		endpoints:      ep,
+		httpClient:     httpClient,
+		pollInterval:   poll,
+		retryBaseDelay: retryBase,
 	}
 }
 
@@ -231,26 +248,47 @@ type gcpErrorEnvelope struct {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, fullURL, quotaProject string, reqBody, respOut any) error {
-	accessTok, _, err := c.creds.AccessToken(ctx)
-	if err != nil {
-		return fmt.Errorf("authenticate control-plane request: %w", err)
-	}
-
-	var bodyReader io.Reader
+	var rawBody []byte
 	if reqBody != nil {
-		raw, err := json.Marshal(reqBody)
+		var err error
+		rawBody, err = json.Marshal(reqBody)
 		if err != nil {
 			return fmt.Errorf("marshal GCP request body: %w", err)
 		}
-		bodyReader = bytes.NewReader(raw)
+	}
+
+	for attempt := range maxTransientAttempts {
+		retryAfter, retryable, err := c.doJSONOnce(ctx, method, fullURL, quotaProject, rawBody, respOut)
+		if err == nil {
+			return nil
+		}
+		if !retryable || attempt == maxTransientAttempts-1 || ctx.Err() != nil {
+			return err
+		}
+		if sleepErr := sleepContext(ctx, c.retryDelay(attempt, retryAfter)); sleepErr != nil {
+			return sleepErr
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *Client) doJSONOnce(ctx context.Context, method, fullURL, quotaProject string, rawBody []byte, respOut any) (retryAfter string, retryable bool, err error) {
+	accessTok, _, err := c.creds.AccessToken(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("authenticate control-plane request: %w", err)
+	}
+
+	var bodyReader io.Reader
+	if rawBody != nil {
+		bodyReader = bytes.NewReader(rawBody)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return fmt.Errorf("create GCP request: %w", err)
+		return "", false, fmt.Errorf("create GCP request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+accessTok)
-	if reqBody != nil {
+	if rawBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if quotaProject != "" && c.creds.IsAuthorizedUser() {
@@ -259,24 +297,93 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL, quotaProject strin
 
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("execute GCP request %s: %w", sanitizeURLForError(fullURL), err)
+		canRetry := isRetryableTransportError(method, fullURL, err)
+		return "", canRetry, fmt.Errorf("execute GCP request %s: %w", sanitizeURLForError(fullURL), err)
 	}
 	defer res.Body.Close() //nolint:errcheck // body read errors are already checked; close is transport cleanup
 
 	respBytes, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
-		return fmt.Errorf("read GCP response: %w", err)
+		canRetry := isRetryableTransportError(method, fullURL, err)
+		return "", canRetry, fmt.Errorf("read GCP response: %w", err)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return parseAPIError(res.StatusCode, respBytes)
+		apiErr := parseAPIError(res.StatusCode, respBytes)
+		return res.Header.Get("Retry-After"), isRetryableHTTPStatus(method, fullURL, res.StatusCode), apiErr
 	}
 	if respOut == nil || len(bytes.TrimSpace(respBytes)) == 0 {
-		return nil
+		return "", false, nil
 	}
 	if err := json.Unmarshal(respBytes, respOut); err != nil {
-		return fmt.Errorf("decode GCP JSON response from %s: %w", sanitizeURLForError(fullURL), err)
+		return "", false, fmt.Errorf("decode GCP JSON response from %s: %w", sanitizeURLForError(fullURL), err)
 	}
-	return nil
+	return "", false, nil
+}
+
+func isIdempotentRequest(method, fullURL string) bool {
+	switch method {
+	case http.MethodGet, http.MethodDelete:
+		return true
+	case http.MethodPost:
+		return strings.HasSuffix(sanitizeURLForError(fullURL), ":testIamPermissions")
+	default:
+		return false
+	}
+}
+
+func isRetryableHTTPStatus(method, fullURL string, statusCode int) bool {
+	switch statusCode {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return true
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return isIdempotentRequest(method, fullURL) || method == http.MethodPatch
+	default:
+		return false
+	}
+}
+
+func isRetryableTransportError(method, fullURL string, err error) bool {
+	if !isIdempotentRequest(method, fullURL) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, auth.ErrRedirectBlocked) {
+		return false
+	}
+	return true
+}
+
+func (c *Client) retryDelay(attempt int, retryAfterHeader string) time.Duration {
+	if d, ok := parseRetryAfter(retryAfterHeader, time.Now()); ok {
+		return d
+	}
+	shift := min(attempt, 6)
+	base := min(c.retryBaseDelay<<shift, maxRetryDelay)
+	if base <= 1 {
+		return base
+	}
+	half := base / 2
+	return half + time.Duration(rand.Int64N(int64(base-half+1)))
+}
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0, true
+		}
+		return min(time.Duration(secs)*time.Second, maxRetryAfterDelay), true
+	}
+	if ts, err := http.ParseTime(trimmed); err == nil {
+		d := ts.Sub(now)
+		if d <= 0 {
+			return 0, true
+		}
+		return min(d, maxRetryAfterDelay), true
+	}
+	return 0, false
 }
 
 func parseAPIError(statusCode int, body []byte) *APIError {
@@ -394,20 +501,21 @@ func pollOperation[Op any](
 	endpoint, quotaProject string,
 	isDone func(Op) bool,
 	checkErr func(Op) error,
-) error {
+) (Op, error) {
 	waitCtx, cancel := ensureDeadline(ctx, defaultLROTimeout)
 	defer cancel()
 
+	var zero Op
 	for {
 		if err := sleepContext(waitCtx, c.pollInterval); err != nil {
-			return err
+			return zero, err
 		}
 		var cur Op
 		if err := c.doJSON(waitCtx, http.MethodGet, endpoint, quotaProject, nil, &cur); err != nil {
-			return err
+			return zero, err
 		}
 		if isDone(cur) {
-			return checkErr(cur)
+			return cur, checkErr(cur)
 		}
 	}
 }

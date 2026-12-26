@@ -234,7 +234,7 @@ func (c *listCmd) Run(rc *runContext) error {
 		if err != nil {
 			return err
 		}
-		proxyPort := tunnel.DefaultProxyPort(parsed.String(), inst.CredentialsPath, canonOpts)
+		proxyPort := tunnel.DefaultProxyPort(parsed.String(), inst.EffectiveDBName(), inst.CredentialsPath, canonOpts)
 		items = append(items, listItemJSON{
 			Name:            inst.Name,
 			Type:            string(parsed.Type),

@@ -3,9 +3,12 @@ package relay
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +25,15 @@ func TestEmbeddedDefaultImagePlaceholderRejectedOnResolve(t *testing.T) {
 
 	if !IsOfficialImageRepo(DefaultPinnedImage, OfficialImageRepo) {
 		t.Fatalf("embedded DefaultPinnedImage %q does not match OfficialImageRepo %q", DefaultPinnedImage, OfficialImageRepo)
+	}
+	if !IsOfficialImageDevPlaceholder(DefaultPinnedImage) {
+		t.Fatalf("expected IsOfficialImageDevPlaceholder(%q) == true", DefaultPinnedImage)
+	}
+	if IsOfficialImageDevPlaceholder(OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)) {
+		t.Fatal("expected IsOfficialImageDevPlaceholder to return false for real digest")
+	}
+	if IsOfficialImageDevPlaceholder("") {
+		t.Fatal("expected IsOfficialImageDevPlaceholder to return false for empty string")
 	}
 	// Unstamped dev build placeholder (all-zero sha256) must fail fast locally
 	// instead of passing validation and failing inside a slow Cloud Run LRO.
@@ -1000,5 +1012,232 @@ func TestContainersDriftedDetectsRogueEnvValueSourceCommandAndArgs(t *testing.T)
 		if mask := DiffServiceUpdateMask(tampered, desired, "12345"); !strings.Contains(strings.Join(mask, ","), "template") {
 			t.Fatalf("%s did not trigger template drift: mask=%v", name, mask)
 		}
+	}
+}
+
+func TestOperationalFixesPSCFallbackDeleteOrderAndReconcileChecks(t *testing.T) {
+	t.Parallel()
+
+	// 1. Shared VPC + PSC fallback: Cloud SQL preserves pscErr; AlloyDB falls back to PSC;
+	//    multi-VPC PSC disambiguates via DiscoverOptions.PreferredVPC.
+	var denyForwardingRules atomic.Bool
+	var multiVPC atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case strings.Contains(r.URL.Path, "/v3/projects/"):
+			_ = json.MarshalWrite(w, map[string]any{"name": "projects/12345", "projectId": "proj-1"})
+		case strings.HasSuffix(r.URL.Path, "/instances/sql-shared-psc"):
+			_ = json.MarshalWrite(w, gcp.CloudSQLInstance{
+				Name:                     "sql-shared-psc",
+				Region:                   "us-west1",
+				State:                    "RUNNABLE",
+				DatabaseVersion:          "POSTGRES_18",
+				PSCServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-sql",
+				Settings: gcp.CloudSQLSettings{
+					IPConfiguration: gcp.CloudSQLIPConfig{
+						PrivateNetwork: "projects/host-proj/global/networks/shared-vpc",
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/clusters/adb-shared"):
+			_ = json.MarshalWrite(w, gcp.AlloyDBCluster{
+				Name:    "projects/proj-1/locations/us-west1/clusters/adb-shared",
+				Network: "projects/host-proj/global/networks/shared-vpc",
+			})
+		case strings.HasSuffix(r.URL.Path, "/clusters/adb-shared/instances/primary"):
+			_ = json.MarshalWrite(w, gcp.AlloyDBInstance{
+				Name:  "projects/proj-1/locations/us-west1/clusters/adb-shared/instances/primary",
+				State: "READY",
+				PSCInstanceConfig: gcp.AlloyDBPSCInstanceConfig{
+					ServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-adb",
+				},
+			})
+		case strings.Contains(r.URL.Path, "/forwardingRules"):
+			if denyForwardingRules.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"compute.forwardingRules.list denied"}}`))
+				return
+			}
+			rules := []gcp.ForwardingRule{
+				{
+					Name:                "fr-adb-a",
+					Network:             "projects/proj-1/global/networks/vpc-a",
+					Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-adb",
+					IPAddress:           "10.0.1.20",
+					PSCConnectionStatus: "ACCEPTED",
+				},
+			}
+			if multiVPC.Load() {
+				rules = append(rules, gcp.ForwardingRule{
+					Name:                "fr-adb-b",
+					Network:             "projects/proj-1/global/networks/vpc-b",
+					Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-adb",
+					IPAddress:           "10.0.2.20",
+					PSCConnectionStatus: "ACCEPTED",
+				})
+			}
+			_ = json.MarshalWrite(w, map[string]any{"items": rules})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"not found"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: srv.URL + "/token",
+		Now:      time.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := gcp.NewClient(creds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{SQLAdmin: srv.URL, AlloyDB: srv.URL, Compute: srv.URL, CloudRun: srv.URL, CRM: srv.URL},
+		PollInterval: time.Millisecond,
+	})
+
+	// 1a. Cloud SQL Shared VPC + PSC fallback preserves pscErr (wrapping ErrPSCForwardingRuleDiscovery & 403).
+	denyForwardingRules.Store(true)
+	sqlTarget, _ := uri.Parse("proj-1:us-west1:sql-shared-psc")
+	_, err = DiscoverTarget(context.Background(), client, sqlTarget)
+	if err == nil || !errors.Is(err, ErrPSCForwardingRuleDiscovery) || !gcp.IsPermissionDenied(err) || !strings.Contains(err.Error(), "Shared VPC") {
+		t.Fatalf("expected combined Shared VPC + 403 PSC fallback error, got %v", err)
+	}
+
+	// 1b. AlloyDB Shared VPC + PSC falls back cleanly to local consumer PSC rule.
+	denyForwardingRules.Store(false)
+	adbTarget, _ := uri.Parse("projects/proj-1/locations/us-west1/clusters/adb-shared/instances/primary")
+	dt, err := DiscoverTarget(context.Background(), client, adbTarget)
+	if err != nil || dt.Connectivity != ModePSC || dt.VPC != "vpc-a" || dt.UniquePSCEndpoint != "10.0.1.20" {
+		t.Fatalf("expected AlloyDB Shared-VPC-to-PSC fallback on vpc-a, got %+v err=%v", dt, err)
+	}
+
+	// 1c. Multi-VPC PSC fails with --vpc hint, and succeeds when PreferredVPC is provided.
+	multiVPC.Store(true)
+	if _, err := DiscoverTarget(context.Background(), client, adbTarget); err == nil || !strings.Contains(err.Error(), "--vpc=") {
+		t.Fatalf("expected multi-VPC PSC error recommending --vpc=, got %v", err)
+	}
+	dtB, err := DiscoverTargetWithOptions(context.Background(), client, adbTarget, DiscoverOptions{PreferredVPC: "vpc-b"})
+	if err != nil || dtB.VPC != "vpc-b" || dtB.UniquePSCEndpoint != "10.0.2.20" {
+		t.Fatalf("expected PreferredVPC=vpc-b selection, got %+v err=%v", dtB, err)
+	}
+	if _, err := DiscoverTargetWithOptions(context.Background(), client, adbTarget, DiscoverOptions{PreferredVPC: "vpc-missing"}); err == nil || !strings.Contains(err.Error(), "vpc-a, vpc-b") {
+		t.Fatalf("expected unknown PreferredVPC error listing available VPCs, got %v", err)
+	}
+
+	// 2. DeleteVPCFirewalls validates all 4 rules before deleting any rule,
+	//    and deletes ALLOW rules before DENY rules.
+	var mu sync.Mutex
+	var deletedOrder []string
+	var crossVPCDenyV6 atomic.Bool
+
+	fwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/global/firewalls/"):
+			name := ExtractServiceShortName(r.URL.Path)
+			netLink := "projects/proj-1/global/networks/vpc-main"
+			if crossVPCDenyV6.Load() && name == DenyIPv6FirewallName("vpc-main") {
+				netLink = "projects/proj-1/global/networks/other-vpc"
+			}
+			_ = json.MarshalWrite(w, gcp.Firewall{Name: name, Network: netLink})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/global/firewalls/"):
+			name := ExtractServiceShortName(r.URL.Path)
+			mu.Lock()
+			deletedOrder = append(deletedOrder, name)
+			mu.Unlock()
+			_ = json.MarshalWrite(w, map[string]any{"name": "op-del", "status": "DONE"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fwSrv.Close()
+
+	fwCreds, _ := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: fwSrv.URL + "/token",
+		Now:      time.Now,
+	})
+	fwClient := gcp.NewClient(fwCreds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{Compute: fwSrv.URL},
+		PollInterval: time.Millisecond,
+	})
+
+	// 2a. Cross-VPC conflict on 4th rule aborts BEFORE any DELETE is issued.
+	crossVPCDenyV6.Store(true)
+	if err := DeleteVPCFirewalls(context.Background(), fwClient, "proj-1", "12345", "vpc-main"); err == nil || !strings.Contains(err.Error(), "other-vpc") {
+		t.Fatalf("expected cross-VPC refusal, got %v", err)
+	}
+	if len(deletedOrder) != 0 {
+		t.Fatalf("expected 0 firewall deletes when 4th rule fails ownership check, got %v", deletedOrder)
+	}
+
+	// 2b. Clean delete removes ALLOW rules strictly before DENY rules.
+	crossVPCDenyV6.Store(false)
+	if err := DeleteVPCFirewalls(context.Background(), fwClient, "proj-1", "12345", "vpc-main"); err != nil {
+		t.Fatalf("DeleteVPCFirewalls failed: %v", err)
+	}
+	wantOrder := []string{
+		AllowIPv4FirewallName("vpc-main"),
+		AllowIPv6FirewallName("vpc-main"),
+		DenyIPv4FirewallName("vpc-main"),
+		DenyIPv6FirewallName("vpc-main"),
+	}
+	if !slices.Equal(deletedOrder, wantOrder) {
+		t.Fatalf("firewall delete order = %v, want fail-closed ALLOW-before-DENY %v", deletedOrder, wantOrder)
+	}
+
+	// 3. ReconcileRelay rejects when discovered endpoints omit dt's own endpoints.
+	missingTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			_ = json.MarshalWrite(w, map[string]any{"access_token": "tok", "expires_in": 3600})
+		case strings.Contains(r.URL.Path, "/serviceAccounts/"):
+			_ = json.MarshalWrite(w, gcp.ServiceAccount{Email: ServiceAccountEmail("proj-1")})
+		case strings.Contains(r.URL.Path, "/forwardingRules"):
+			_ = json.MarshalWrite(w, map[string]any{"items": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/instances"):
+			// Return a DIFFERENT DB on the same VPC so AllowedTargets is non-empty
+			// yet missing dt's own IP 10.0.1.99:3307.
+			_ = json.MarshalWrite(w, map[string]any{
+				"items": []gcp.CloudSQLInstance{
+					{
+						Name:            "other-sql",
+						Region:          "us-west1",
+						DatabaseVersion: "POSTGRES_18",
+						IPAddresses:     []gcp.CloudSQLIPAddress{{Type: "PRIVATE", IPAddress: "10.0.1.5"}},
+						Settings:        gcp.CloudSQLSettings{IPConfiguration: gcp.CloudSQLIPConfig{PrivateNetwork: "projects/proj-1/global/networks/vpc-main"}},
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/clusters"):
+			_ = json.MarshalWrite(w, map[string]any{"clusters": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"not found"}}`))
+		}
+	}))
+	defer missingTargetSrv.Close()
+
+	mtCreds, _ := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: missingTargetSrv.URL + "/token",
+		Now:      time.Now,
+	})
+	mtClient := gcp.NewClient(mtCreds, gcp.ClientOptions{
+		Endpoints:    gcp.Endpoints{SQLAdmin: missingTargetSrv.URL, AlloyDB: missingTargetSrv.URL, Compute: missingTargetSrv.URL, CloudRun: missingTargetSrv.URL, IAM: missingTargetSrv.URL},
+		PollInterval: time.Millisecond,
+	})
+	missingDT := DiscoveredTarget{
+		Target:     uri.Target{Type: uri.TypeCloudSQL, Project: "proj-1", Region: "us-west1", Instance: "missing-sql"},
+		VPC:        "vpc-main",
+		PrivateIPs: []string{"10.0.1.99"},
+	}
+	if _, err := ReconcileRelay(context.Background(), mtClient, mtCreds, missingDT, CreateOptions{
+		OfficialPinnedImage: OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64),
+	}); err == nil || !strings.Contains(err.Error(), "10.0.1.99:3307") {
+		t.Fatalf("expected ReconcileRelay to fail when dt's own endpoint is missing from AllowedTargets, got %v", err)
 	}
 }

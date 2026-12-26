@@ -636,17 +636,25 @@ func FuzzValidateStartupHeader(f *testing.F) {
 func TestDefaultProxyPortDeterministicAndDistinct(t *testing.T) {
 	t.Parallel()
 
-	pStaging := DefaultProxyPort("my-proj:us-central1:staging-01", "", "")
-	pStagingAgain := DefaultProxyPort("my-proj:us-central1:staging-01", "", "")
-	pProd := DefaultProxyPort("my-proj:us-central1:prod-01", "", "")
-	pStagingROCreds := DefaultProxyPort("my-proj:us-central1:staging-01", "~/ro-sa.json", "")
-	pStagingROOpts := DefaultProxyPort("my-proj:us-central1:staging-01", "", "default_transaction_read_only=on")
+	pStaging := DefaultProxyPort("my-proj:us-central1:staging-01", "", "", "")
+	pStagingPostgres := DefaultProxyPort("my-proj:us-central1:staging-01", "postgres", "", "")
+	pStagingAgain := DefaultProxyPort("my-proj:us-central1:staging-01", "", "", "")
+	pStagingAppDB := DefaultProxyPort("my-proj:us-central1:staging-01", "analytics", "", "")
+	pStagingOtherDB := DefaultProxyPort("my-proj:us-central1:staging-01", "billing", "", "")
+	pProd := DefaultProxyPort("my-proj:us-central1:prod-01", "", "", "")
+	pStagingROCreds := DefaultProxyPort("my-proj:us-central1:staging-01", "", "~/ro-sa.json", "")
+	pStagingROOpts := DefaultProxyPort("my-proj:us-central1:staging-01", "", "", "default_transaction_read_only=on")
 
 	if pStaging != pStagingAgain {
 		t.Fatalf("DefaultProxyPort not deterministic: %d != %d", pStaging, pStagingAgain)
 	}
+	if pStaging != pStagingPostgres {
+		t.Fatalf("empty dbName and default 'postgres' should map to same port: %d != %d", pStaging, pStagingPostgres)
+	}
 	for name, p := range map[string]int{
 		"staging":          pStaging,
+		"staging-appdb":    pStagingAppDB,
+		"staging-otherdb":  pStagingOtherDB,
 		"prod":             pProd,
 		"staging-ro-creds": pStagingROCreds,
 		"staging-ro-opts":  pStagingROOpts,
@@ -657,6 +665,9 @@ func TestDefaultProxyPortDeterministicAndDistinct(t *testing.T) {
 		if p == 5432 {
 			t.Fatalf("%s port must not be 5432", name)
 		}
+	}
+	if pStaging == pStagingAppDB || pStagingAppDB == pStagingOtherDB {
+		t.Fatalf("expected distinct ports when dbName differs: postgres=%d analytics=%d billing=%d", pStaging, pStagingAppDB, pStagingOtherDB)
 	}
 	if pStaging == pProd {
 		t.Fatalf("expected distinct ports for staging and prod, both got %d", pStaging)
@@ -1048,5 +1059,221 @@ func TestAcceptBackoffProgressionAndCancellation(t *testing.T) {
 	cancel()
 	if waitAcceptBackoff(ctx, context.Background(), time.Second) {
 		t.Fatal("expected waitAcceptBackoff to abort immediately on canceled ctx")
+	}
+}
+
+type failingReadConn struct {
+	net.Conn
+	failAfterOnce sync.Once
+	failErr       error
+	releaseFail   chan struct{}
+}
+
+func (c *failingReadConn) Read(p []byte) (int, error) {
+	<-c.releaseFail
+	var err error
+	c.failAfterOnce.Do(func() {
+		err = c.failErr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return 0, io.EOF
+}
+
+func TestBindLoopbackAndMidSessionTunnelDropReporting(t *testing.T) {
+	t.Parallel()
+
+	// 1. BindLoopback validates port bounds and busy ports upfront.
+	if _, err := BindLoopback(-1); err == nil || !strings.Contains(err.Error(), "invalid local port") {
+		t.Fatalf("expected invalid local port error for -1, got %v", err)
+	}
+	if _, err := BindLoopback(70000); err == nil || !strings.Contains(err.Error(), "invalid local port") {
+		t.Fatalf("expected invalid local port error for 70000, got %v", err)
+	}
+	prebound, err := BindLoopback(0)
+	if err != nil {
+		t.Fatalf("BindLoopback(0) failed: %v", err)
+	}
+	boundPort := prebound.Addr().(*net.TCPAddr).Port
+	if _, err := BindLoopback(boundPort); err == nil || !strings.Contains(err.Error(), "port may be in use") {
+		_ = prebound.Close()
+		t.Fatalf("expected busy port error for %d, got %v", boundPort, err)
+	}
+
+	// 2. LocalProxy adopts prebound listener and reports unexpected mid-session
+	//    remote drops via OnError, without firing on clean client EOF or Close().
+	errCh := make(chan error, 8)
+	var mode atomic.Int32 // 0 = unexpected drop, 1 = clean EOF, 2 = stay open until proxy.Close()
+	releaseDrop := make(chan struct{})
+	openReady := make(chan struct{})
+
+	p, err := ListenLocal(func(_ context.Context) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		switch mode.Load() {
+		case 0:
+			go func() {
+				defer c2.Close() //nolint:errcheck // net.Pipe cleanup
+				buf := make([]byte, 256)
+				_, _ = c2.Read(buf)
+				close(releaseDrop)
+				_, _ = io.Copy(io.Discard, c2)
+			}()
+			return &failingReadConn{
+				Conn:        c1,
+				failErr:     errors.New("received close frame: status = StatusGoingAway"),
+				releaseFail: releaseDrop,
+			}, nil
+		case 1:
+			go func() {
+				defer c2.Close() //nolint:errcheck // net.Pipe cleanup
+				_, _ = io.Copy(io.Discard, c2)
+			}()
+			return c1, nil
+		default:
+			go func() {
+				defer c2.Close() //nolint:errcheck // net.Pipe cleanup
+				buf := make([]byte, 256)
+				_, _ = c2.Read(buf)
+				close(openReady)
+				_, _ = io.Copy(io.Discard, c2)
+			}()
+			return c1, nil
+		}
+	}, LocalProxyOptions{
+		Listener:     prebound,
+		ExpectedUser: "dev@example.com",
+		OnError: func(e error) {
+			errCh <- e
+		},
+	})
+	if err != nil {
+		_ = prebound.Close()
+		t.Fatalf("ListenLocal with prebound listener failed: %v", err)
+	}
+	if p.Port() != boundPort {
+		t.Fatalf("proxy port = %d, want prebound %d", p.Port(), boundPort)
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	go p.Serve(serveCtx)
+
+	// 2a. Unexpected remote drop reports once via OnError.
+	mode.Store(0)
+	cDrop, err := net.DialTimeout("tcp4", p.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cDrop.Write(buildStartupMessage("user\x00dev@example.com\x00\x00")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case gotErr := <-errCh:
+		if !strings.Contains(gotErr.Error(), "tunnel disconnected") || !strings.Contains(gotErr.Error(), "StatusGoingAway") {
+			t.Fatalf("unexpected drop error: %v", gotErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mid-session tunnel drop error")
+	}
+	_ = cDrop.Close()
+
+	// 2b. Clean client disconnect must NOT invoke OnError.
+	mode.Store(1)
+	cClean, err := net.DialTimeout("tcp4", p.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cClean.Write(buildStartupMessage("user\x00dev@example.com\x00\x00")); err != nil {
+		t.Fatal(err)
+	}
+	_ = cClean.(*net.TCPConn).CloseWrite()
+	_, _ = io.ReadAll(cClean)
+	_ = cClean.Close()
+
+	// 2c. Graceful LocalProxy.Close() during active session must NOT invoke OnError.
+	mode.Store(2)
+	cOpen, err := net.DialTimeout("tcp4", p.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cOpen.Write(buildStartupMessage("user\x00dev@example.com\x00\x00")); err != nil {
+		t.Fatal(err)
+	}
+	<-openReady
+	cancelServe()
+	if err := p.Close(); err != nil {
+		t.Fatalf("proxy.Close failed: %v", err)
+	}
+	_ = cOpen.Close()
+
+	select {
+	case spurious := <-errCh:
+		t.Fatalf("expected no OnError on clean disconnect or Close, got: %v", spurious)
+	default:
+	}
+}
+
+func TestKeepalivePingTimeoutSurfacesClearError(t *testing.T) {
+	t.Parallel()
+
+	const serviceURI = "https://gcpg-relay-ping-timeout.run.app"
+	blackholeSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		accept := computeWSAcceptKey(r.Header.Get("Sec-WebSocket-Key"))
+		raw, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer raw.Close() //nolint:errcheck // test cleanup
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+		// Never answer Ping frames.
+		time.Sleep(3 * time.Second)
+	}))
+	defer blackholeSrv.Close()
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tok := buildTestJWT(t, auth.JWTClaims{
+			Email:         "dev@example.com",
+			EmailVerified: true,
+			Aud:           "cid",
+			Exp:           time.Now().Add(time.Hour).Unix(),
+		})
+		_ = json.MarshalWrite(w, map[string]any{"access_token": "a", "id_token": tok, "expires_in": 3600})
+	}))
+	defer tokenSrv.Close()
+
+	creds, err := auth.ParseJSON([]byte(`{"type":"authorized_user","client_id":"cid","client_secret":"s","refresh_token":"r"}`), "mem", auth.Options{
+		TokenURL: tokenSrv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dialer, err := NewRelayDialer(RelayDialerConfig{
+		ServiceURI:      serviceURI,
+		CustomAudiences: []string{"cid"},
+		Creds:           creds,
+		HTTPClient:      runAppTransport(blackholeSrv),
+		PingInterval:    30 * time.Millisecond,
+		PongTimeout:     40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := dialer.Dial(context.Background(), "tcp", "10.0.1.3:5433")
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer conn.Close() //nolint:errcheck // test cleanup
+
+	// Active Read allows keepaliveConn.canPingNow() to send a Ping, which times out
+	// against the blackholed server and must surface a clear keepalive timeout error.
+	buf := make([]byte, 16)
+	_, readErr := conn.Read(buf)
+	if readErr == nil || !strings.Contains(readErr.Error(), "WebSocket keepalive ping timed out") {
+		t.Fatalf("expected keepalive ping timeout error, got %v", readErr)
 	}
 }

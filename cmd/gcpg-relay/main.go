@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,18 +16,21 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatalf("gcpg-relay: %v", err)
+	logger := relayserver.NewCloudLoggingLogger(os.Stderr)
+	if err := run(logger); err != nil {
+		logger.Error("gcpg-relay failed", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(logger *slog.Logger) error {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 	srv, err := relayserver.New(relayserver.Config{
 		AllowedTargetsRaw: os.Getenv("GCPG_ALLOWED_TARGETS"),
+		Logger:            logger,
 	})
 	if err != nil {
 		return err

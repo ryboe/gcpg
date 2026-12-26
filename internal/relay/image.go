@@ -89,6 +89,12 @@ func IsOfficialImageRepo(ref, officialRepo string) bool {
 	return ImageRepository(ref) == officialRepo
 }
 
+// IsOfficialImageDevPlaceholder reports whether ref uses the unconfigured
+// all-zero placeholder digest embedded in non-release dev builds.
+func IsOfficialImageDevPlaceholder(ref string) bool {
+	return strings.HasSuffix(ref, "@"+placeholderDigest)
+}
+
 // ResolveReconcileImage decides the target container image for `gcpg relay create`.
 //   - If explicitImage != "": validate digest and use it.
 //   - If creating new service (existingImage == ""): validate & use officialPinnedImage.
@@ -117,7 +123,7 @@ func ResolveReconcileImage(explicitImage, existingImage, officialPinnedImage, of
 		}, nil
 	}
 
-	if ImageDigest(officialPinnedImage) == "" && strings.HasSuffix(officialPinnedImage, "@"+placeholderDigest) {
+	if IsOfficialImageDevPlaceholder(officialPinnedImage) {
 		return ImageResolution{}, errors.New("embedded default relay image digest is unset (dev build); pass --image=<repo>@sha256:<64-hex> or build with -ldflags=\"-X main.relayImage=<ref>@sha256:<64-hex>\"")
 	}
 	if err := ValidateDigestPinnedImage(officialPinnedImage); err != nil {

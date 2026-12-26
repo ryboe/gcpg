@@ -14,10 +14,13 @@ const (
 )
 
 // DefaultProxyPort deterministically maps a canonical database URI (plus
-// optional credentials path and canonical pg_options) to a stable loopback TCP
-// port in [20000, 31999].
-func DefaultProxyPort(canonURI, credsPath, canonicalPGOptions string) int {
+// optional database name, credentials path, and canonical pg_options) to a
+// stable loopback TCP port in [20000, 31999].
+func DefaultProxyPort(canonURI, dbName, credsPath, canonicalPGOptions string) int {
 	key := canonURI
+	if dbName != "" && dbName != "postgres" {
+		key += "\x00db:" + dbName
+	}
 	if credsPath != "" {
 		key += "\x00" + credsPath
 	}

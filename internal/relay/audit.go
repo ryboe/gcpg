@@ -66,58 +66,73 @@ func (r FirewallAuditResult) APIErrors() []error {
 }
 
 // AuditFirewalls fetches and strictly validates all 4 gcpg-managed VPC egress
-// firewall rules plus effective VPC/policy shadowing rules.
+// firewall rules plus effective VPC/policy shadowing rules for a database target.
 func AuditFirewalls(ctx context.Context, client *gcp.Client, dt DiscoveredTarget) FirewallAuditResult {
-	var res FirewallAuditResult
-
 	reqCIDRs, cidrErr := dt.RequiredHostCIDRs()
+	res := AuditFirewallsForVPC(ctx, client, dt.Target.Project, dt.ProjectNumber, dt.Target.Region, dt.VPC, reqCIDRs)
 	if cidrErr != nil {
-		res.Issues = append(res.Issues, cidrErr.Error())
-	} else {
-		res.RequiredCIDRs = reqCIDRs
+		res.Issues = append([]string{cidrErr.Error()}, res.Issues...)
 	}
-	reqV4, reqV6 := splitCIDRsByFamily(reqCIDRs)
+	return res
+}
 
-	plan := PlanFirewalls(dt.Target.Project, dt.VPC, nil, nil)
+// AuditFirewallsForVPC audits the 4 gcpg-managed egress firewalls and effective
+// VPC/regional shadowing rules for (project, region, vpc). When requiredCIDRs
+// is empty (e.g., inspecting an orphaned relay without a database target),
+// absent ALLOW rules are reported as ABSENT while present ALLOW rules are still
+// strictly validated as host-scoped (/32 or /128).
+func AuditFirewallsForVPC(ctx context.Context, client *gcp.Client, project, projNum, region, vpc string, requiredCIDRs []string) FirewallAuditResult {
+	res := FirewallAuditResult{
+		RequiredCIDRs: slices.Clone(requiredCIDRs),
+	}
+	reqV4, reqV6 := splitCIDRsByFamily(requiredCIDRs)
+
+	plan := PlanFirewalls(project, vpc, nil, nil)
 	res.Rules = []FirewallRuleAudit{
-		auditAllowFirewallRule(ctx, client, dt.Target.Project, dt.ProjectNumber, dt.VPC, false, reqV4),
-		auditDenyFirewallRule(ctx, client, dt.Target.Project, dt.ProjectNumber, dt.VPC, plan.DenyIPv4, "IPv4"),
-		auditAllowFirewallRule(ctx, client, dt.Target.Project, dt.ProjectNumber, dt.VPC, true, reqV6),
-		auditDenyFirewallRule(ctx, client, dt.Target.Project, dt.ProjectNumber, dt.VPC, plan.DenyIPv6, "IPv6"),
+		auditAllowFirewallRule(ctx, client, project, projNum, vpc, false, reqV4),
+		auditDenyFirewallRule(ctx, client, project, projNum, vpc, plan.DenyIPv4, "IPv4"),
+		auditAllowFirewallRule(ctx, client, project, projNum, vpc, true, reqV6),
+		auditDenyFirewallRule(ctx, client, project, projNum, vpc, plan.DenyIPv6, "IPv6"),
 	}
 	for _, r := range res.Rules {
 		res.Issues = append(res.Issues, r.Issues...)
 	}
 
-	eff, effErr := client.GetEffectiveFirewalls(ctx, dt.Target.Project, dt.VPC)
+	shadows, effErr := auditEffectiveShadowingRules(ctx, client, project, region, vpc)
 	if effErr != nil {
 		res.EffectiveErr = effErr
-		res.Issues = append(res.Issues, fmt.Sprintf("check effective VPC firewalls on %s: %v", shellquote.Sanitize(dt.VPC), effErr))
+		res.Issues = append(res.Issues, effErr.Error())
 		return res
 	}
-	regEff, regErr := client.GetRegionalEffectiveFirewalls(ctx, dt.Target.Project, dt.Target.Region, dt.VPC)
+	if len(shadows) > 0 {
+		res.ShadowingRules = shadows
+		res.Issues = append(res.Issues, "higher-priority egress firewall shadows relay rules: "+strings.Join(shadows, ", "))
+	}
+	return res
+}
+
+func auditEffectiveShadowingRules(ctx context.Context, client *gcp.Client, project, region, vpc string) ([]string, error) {
+	eff, effErr := client.GetEffectiveFirewalls(ctx, project, vpc)
+	if effErr != nil {
+		return nil, fmt.Errorf("check effective VPC firewalls on %s: %w", shellquote.Sanitize(vpc), effErr)
+	}
+	regEff, regErr := client.GetRegionalEffectiveFirewalls(ctx, project, region, vpc)
 	if regErr != nil {
-		res.EffectiveErr = regErr
-		res.Issues = append(res.Issues, fmt.Sprintf("check regional effective firewall policies on %s (%s): %v",
-			shellquote.Sanitize(dt.VPC), shellquote.Sanitize(dt.Target.Region), regErr))
-		return res
+		return nil, fmt.Errorf("check regional effective firewall policies on %s (%s): %w",
+			shellquote.Sanitize(vpc), shellquote.Sanitize(region), regErr)
 	}
 
-	enforcementOrder := resolveNetworkEnforcementOrder(ctx, client, dt.Target.Project, dt.VPC)
+	enforcementOrder := resolveNetworkEnforcementOrder(ctx, client, project, vpc)
 	auditOpts := ShadowAuditOptions{
-		Project:          dt.Target.Project,
-		VPC:              dt.VPC,
+		Project:          project,
+		VPC:              vpc,
 		EnforcementOrder: enforcementOrder,
 	}
 	shadows := append(
 		FindShadowingRules(eff, auditOpts),
 		FindShadowingRules(regEff, auditOpts)...,
 	)
-	if shadows = dedupSorted(shadows); len(shadows) > 0 {
-		res.ShadowingRules = shadows
-		res.Issues = append(res.Issues, "higher-priority egress firewall shadows relay rules: "+strings.Join(shadows, ", "))
-	}
-	return res
+	return dedupSorted(shadows), nil
 }
 
 func resolveNetworkEnforcementOrder(ctx context.Context, client *gcp.Client, project, vpc string) string {

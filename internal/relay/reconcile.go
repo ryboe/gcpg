@@ -44,6 +44,7 @@ type CreateResult struct {
 	CreatedService bool
 	UpdatedService bool
 	ImageNotice    string
+	Warnings       []string
 	Endpoints      EndpointSet
 }
 
@@ -157,6 +158,12 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 	if len(regionEndpoints.AllowedTargets) == 0 {
 		return CreateResult{}, fmt.Errorf("no discoverable PostgreSQL endpoints found in VPC %q (%s) for GCPG_ALLOWED_TARGETS", dt.VPC, dt.Target.Region)
 	}
+	if missing := missingTargetEndpoints(regionEndpoints.AllowedTargets, dt.TargetEndpoints()); len(missing) > 0 {
+		return CreateResult{}, fmt.Errorf(
+			"discovered endpoints for VPC %q (%s) did not include target %s endpoints (%s); verify database private IP/PSC status and retry",
+			dt.VPC, dt.Target.Region, dt.Target.String(), strings.Join(missing, ", "),
+		)
+	}
 
 	requiresInternalIPv6 := dt.UsesInternalIPv6 || len(regionEndpoints.IPv6CIDRs) > 0
 	chosenSubnet, err := chooseReconcileSubnet(ctx, client, dt, serviceID, opts.ExplicitSubnet, requiresInternalIPv6)
@@ -185,6 +192,8 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 		return CreateResult{}, err
 	}
 
+	warnings := checkReconcileShadowingWarnings(ctx, client, dt.Target.Project, dt.Target.Region, dt.VPC)
+
 	return CreateResult{
 		Service:        svc,
 		ServiceID:      serviceID,
@@ -194,8 +203,30 @@ func ReconcileRelay(ctx context.Context, client *gcp.Client, creds *auth.Credent
 		CreatedService: created,
 		UpdatedService: updated,
 		ImageNotice:    imgNotice,
+		Warnings:       warnings,
 		Endpoints:      regionEndpoints,
 	}, nil
+}
+
+func missingTargetEndpoints(allowed, required []string) []string {
+	var missing []string
+	for _, ep := range required {
+		if !slices.Contains(allowed, ep) {
+			missing = append(missing, ep)
+		}
+	}
+	return missing
+}
+
+func checkReconcileShadowingWarnings(ctx context.Context, client *gcp.Client, project, region, vpc string) []string {
+	shadows, err := auditEffectiveShadowingRules(ctx, client, project, region, vpc)
+	if err != nil || len(shadows) == 0 {
+		return nil
+	}
+	return []string{
+		fmt.Sprintf("higher-priority egress firewall rules on VPC %q shadow gcpg relay rules: %s (run `gcpg relay status` for details)",
+			vpc, strings.Join(shadows, "; ")),
+	}
 }
 
 func chooseReconcileSubnet(ctx context.Context, client *gcp.Client, dt DiscoveredTarget, serviceID, explicitSubnet string, requiresInternalIPv6 bool) (gcp.Subnetwork, error) {
@@ -636,8 +667,8 @@ func buildFirewallPatch(desired gcp.Firewall) gcp.Firewall {
 func managedVPCFirewallNames(vpc string) []string {
 	return []string{
 		AllowIPv4FirewallName(vpc),
-		DenyIPv4FirewallName(vpc),
 		AllowIPv6FirewallName(vpc),
+		DenyIPv4FirewallName(vpc),
 		DenyIPv6FirewallName(vpc),
 	}
 }
@@ -662,20 +693,15 @@ func ListManagedVPCFirewalls(ctx context.Context, client *gcp.Client, project, p
 	return existingNames, nil
 }
 
-// DeleteVPCFirewalls deletes all 4 gcpg-managed VPC egress firewall rules
-// after verifying each existing rule belongs to (project, vpc).
+// DeleteVPCFirewalls validates ownership of all 4 gcpg-managed VPC egress
+// firewall rules up front, then deletes ALLOW rules before DENY rules so
+// partial failures stay fail-closed.
 func DeleteVPCFirewalls(ctx context.Context, client *gcp.Client, project, projNum, vpc string) error {
-	for _, name := range managedVPCFirewallNames(vpc) {
-		existing, err := client.GetFirewall(ctx, project, name)
-		if err != nil {
-			if gcp.IsNotFound(err) {
-				continue
-			}
-			return fmt.Errorf("inspect firewall %s before delete: %w", name, err)
-		}
-		if !FirewallNetworkMatches(existing.Network, project, projNum, vpc) {
-			return fmt.Errorf("firewall %q is attached to network %q, not VPC %q (refusing to delete cross-VPC rule)", name, existing.Network, vpc)
-		}
+	verifiedNames, err := ListManagedVPCFirewalls(ctx, client, project, projNum, vpc)
+	if err != nil {
+		return err
+	}
+	for _, name := range verifiedNames {
 		if err := client.DeleteFirewall(ctx, project, name); err != nil && !gcp.IsNotFound(err) {
 			return fmt.Errorf("delete firewall %s: %w", name, err)
 		}
