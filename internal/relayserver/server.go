@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -369,6 +370,19 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+type readErrTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (t *readErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
 func bridgeRelayConns(ws *websocket.Conn, wsConn, upstream net.Conn) {
 	defer func() {
 		_ = ws.CloseNow()
@@ -377,30 +391,48 @@ func bridgeRelayConns(ws *websocket.Conn, wsConn, upstream net.Conn) {
 	}()
 
 	var wg sync.WaitGroup
+	var wsReadTooBig atomic.Bool
 
 	// upstream -> ws: on clean DB EOF send StatusNormalClosure BEFORE calling
 	// wsConn.Close() (which cancels readCtx and hard-closes the underlying socket).
-	// On error, tear down immediately via CloseNow without blocking on a handshake.
+	// On DB read errors tear down immediately via CloseNow unless ws -> upstream
+	// is completing a StatusMessageTooBig close handshake; if wsConn.Write failed
+	// (upSrc.err == nil), avoid racing CloseNow against an active WS close frame.
 	wg.Go(func() {
-		_, err := io.Copy(wsConn, upstream)
-		if err == nil {
-			_ = ws.Close(websocket.StatusNormalClosure, "")
-		} else {
-			_ = ws.CloseNow()
+		upSrc := &readErrTracker{r: upstream}
+		_, err := io.Copy(wsConn, upSrc)
+		if !wsReadTooBig.Load() {
+			switch {
+			case err == nil:
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+				_ = wsConn.Close()
+			case upSrc.err != nil:
+				_ = ws.CloseNow()
+				_ = wsConn.Close()
+			}
 		}
-		_ = wsConn.Close()
 		_ = upstream.Close()
 	})
 
 	// ws -> upstream: a WebSocket EOF means the peer has already closed the
 	// WebSocket (there is no RFC 6455 half-close), so propagate TCP FIN if
 	// supported and tear down immediately instead of lingering on a closed WS.
+	// On ErrMessageTooBig, complete the close handshake via ws.Close so unread
+	// oversized frame bytes are drained instead of triggering TCP RST on Linux
+	// (which would discard the StatusMessageTooBig 1009 close frame on the peer).
 	wg.Go(func() {
 		_, err := io.Copy(upstream, wsConn)
 		if err == nil {
 			if cw, ok := upstream.(closeWriter); ok {
 				_ = cw.CloseWrite()
 			}
+		}
+		if errors.Is(err, websocket.ErrMessageTooBig) {
+			wsReadTooBig.Store(true)
+			_ = upstream.Close()
+			_ = ws.Close(websocket.StatusMessageTooBig, "message too big")
+			_ = wsConn.Close()
+			return
 		}
 		_ = upstream.Close()
 		_ = ws.CloseNow()
