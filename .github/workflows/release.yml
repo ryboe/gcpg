@@ -161,7 +161,7 @@ jobs:
             echo "Error: invalid release tag format: $TAG_NAME" >&2
             exit 1
           fi
-          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          if [[ ! "$COMMIT_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
             echo "Error: unexpected commit SHA: $COMMIT_SHA" >&2
             exit 1
           fi
