@@ -137,37 +137,56 @@ func FormatCommand(cmd string, args ...string) string {
 	return strings.Join(parts, " ")
 }
 
+// FormatChmodCommand formats a portable `chmod <mode> <path>` command that works
+// on both GNU Linux and macOS BSD while preventing leading-'-' relative paths
+// from being interpreted as chmod flags.
+func FormatChmodCommand(mode, path string) string {
+	clean := Sanitize(path)
+	if strings.HasPrefix(clean, "-") {
+		clean = "./" + clean
+	}
+	return FormatCommand("chmod", mode, clean)
+}
+
 // FormatFlag formats a --flag=value token with value sanitized and safely quoted.
 func FormatFlag(flagName, value string) string {
 	return Sanitize(flagName) + "=" + Quote(value)
 }
 
 // FormatGCloudMapArg formats key=value pairs for gcloud flags such as
-// --database-flags. If any key or value contains a comma, it picks an unused
-// gcloud caret custom delimiter (^DELIM^) and single-quotes the full flag value.
+// --database-flags. If any key or value contains control/escape characters that
+// cannot be losslessly preserved in a copy-pasteable command, it returns an
+// error rather than silently mutating production flags. Whenever a comma or
+// leading '^' would be ambiguous, it picks a custom gcloud delimiter (^DELIM^)
+// verified to round-trip cleanly across join boundaries.
 func FormatGCloudMapArg(flagName string, pairs [][2]string) (string, error) {
-	sanitized := make([][2]string, 0, len(pairs))
-	needsCustomDelim := false
 	for _, kv := range pairs {
-		k := Sanitize(kv[0])
-		v := Sanitize(kv[1])
-		if strings.ContainsRune(k, ',') || strings.ContainsRune(v, ',') {
-			needsCustomDelim = true
+		if err := validateLosslessMapPair(kv[0], kv[1]); err != nil {
+			return "", err
 		}
-		sanitized = append(sanitized, [2]string{k, v})
 	}
-	if !needsCustomDelim {
-		joined := joinKeyValues(sanitized, ",")
+	if isLosslessDelimiter(pairs, ",") {
+		joined := joinKeyValues(pairs, ",")
 		if !strings.HasPrefix(joined, "^") {
 			return FormatFlag(flagName, joined), nil
 		}
 	}
-	delim, err := chooseUnusedDelimiter(sanitized)
+	delim, err := chooseUnusedDelimiter(pairs)
 	if err != nil {
 		return "", err
 	}
-	val := fmt.Sprintf("^%s^%s", delim, joinKeyValues(sanitized, delim))
+	val := fmt.Sprintf("^%s^%s", delim, joinKeyValues(pairs, delim))
 	return fmt.Sprintf("%s=%s", Sanitize(flagName), ForceQuote(val)), nil
+}
+
+func validateLosslessMapPair(k, v string) error {
+	if k == "" || strings.ContainsRune(k, '=') {
+		return fmt.Errorf("invalid gcloud map flag key %q", Sanitize(k))
+	}
+	if Sanitize(k) != k || Sanitize(v) != v {
+		return fmt.Errorf("gcloud map flag %q contains control or escape characters that cannot be safely formatted losslessly", Sanitize(k))
+	}
+	return nil
 }
 
 func joinKeyValues(pairs [][2]string, delim string) string {
@@ -179,20 +198,34 @@ func joinKeyValues(pairs [][2]string, delim string) string {
 }
 
 func chooseUnusedDelimiter(pairs [][2]string) (string, error) {
-	candidates := []string{":", ";", "|", "~", "#", "%", "@", "!", "++", "::", ";;"}
+	candidates := []string{":", ";", "|", "~", "#", "%", "@", "!", "+", "/", "?", "++", "::", ";;", "||", "~~", "##"}
 	for _, cand := range candidates {
-		if !containsDelimiter(pairs, cand) {
+		if isLosslessDelimiter(pairs, cand) {
 			return cand, nil
 		}
 	}
 	return "", fmt.Errorf("unable to select safe gcloud delimiter for flag values")
 }
 
-func containsDelimiter(pairs [][2]string, delim string) bool {
-	for _, kv := range pairs {
-		if strings.Contains(kv[0], delim) || strings.Contains(kv[1], delim) {
-			return true
+// isLosslessDelimiter verifies that joining pairs with delim and splitting back
+// left-to-right on delim reproduces the exact key=value elements (preventing
+// multi-character delimiter boundary collisions such as trailing ':' + "::").
+func isLosslessDelimiter(pairs [][2]string, delim string) bool {
+	if delim == "" || strings.ContainsRune(delim, '^') {
+		return false
+	}
+	if len(pairs) == 0 {
+		return true
+	}
+	joined := joinKeyValues(pairs, delim)
+	parts := strings.Split(joined, delim)
+	if len(parts) != len(pairs) {
+		return false
+	}
+	for i, kv := range pairs {
+		if parts[i] != kv[0]+"="+kv[1] {
+			return false
 		}
 	}
-	return false
+	return true
 }
