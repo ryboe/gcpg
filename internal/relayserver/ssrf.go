@@ -39,6 +39,10 @@ func IsAllowedUpstreamAddr(addr netip.Addr) bool {
 
 // ValidateSocketAddr verifies a net.Dialer.Control address string before connect(2).
 func ValidateSocketAddr(address string) error {
+	return validateSocketAddrWithAllowlist(address, nil)
+}
+
+func validateSocketAddrWithAllowlist(address string, allowedByPort map[uint16]map[netip.Addr]struct{}) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return fmt.Errorf("%w: invalid address %q", ErrBlockedIP, address)
@@ -46,11 +50,18 @@ func ValidateSocketAddr(address string) error {
 	if !IsAllowedUpstreamAddr(ap.Addr()) {
 		return fmt.Errorf("%w: %s", ErrBlockedIP, ap.Addr())
 	}
+	if ipsForPort := allowedByPort[ap.Port()]; len(ipsForPort) > 0 {
+		if _, ok := ipsForPort[ap.Addr()]; !ok {
+			return fmt.Errorf("%w: resolved address %s is not in GCPG_ALLOWED_TARGETS", ErrBlockedIP, ap)
+		}
+	}
 	return nil
 }
 
-func dialControl(_, address string, _ syscall.RawConn) error {
-	return ValidateSocketAddr(address)
+func newDialControl(allowedByPort map[uint16]map[netip.Addr]struct{}) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		return validateSocketAddrWithAllowlist(address, allowedByPort)
+	}
 }
 
 // CanonicalizeHost validates and canonicalizes a /tunnel host parameter.

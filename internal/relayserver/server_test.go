@@ -217,8 +217,20 @@ func TestRelayServerFailClosedSSRFAndCSWSH(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on cross-origin WebSocket upgrade, got %d", resp.StatusCode)
 	}
+
+	// Even a same-host Origin header is rejected because gcpg never sends Origin.
+	sameOriginReq := newWSUpgradeRequest(ts.URL + "/tunnel?host=10.0.1.3&port=5433")
+	sameOriginReq.Header.Set("Origin", ts.URL)
+	sameOriginResp, err := http.DefaultClient.Do(sameOriginReq)
+	if err != nil {
+		t.Fatalf("same-origin request failed: %v", err)
+	}
+	defer sameOriginResp.Body.Close() //nolint:errcheck // test response cleanup
+	if sameOriginResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on same-host Origin WebSocket upgrade, got %d", sameOriginResp.StatusCode)
+	}
 	if dials.Load() != 0 {
-		t.Fatalf("expected 0 upstream dials on invalid/cross-origin handshakes, got %d", dials.Load())
+		t.Fatalf("expected 0 upstream dials on invalid/Origin handshakes, got %d", dials.Load())
 	}
 }
 
@@ -332,4 +344,185 @@ func FuzzTunnelQuery(f *testing.F) {
 			_ = ValidateSocketAddr(net.JoinHostPort(canon, "5433"))
 		}
 	})
+}
+
+func TestRelayServerShutdownUnresponsivePeersAndInFlightDial(t *testing.T) {
+	t.Parallel()
+
+	inStalledDial := make(chan struct{})
+	dialCanceled := make(chan struct{})
+	var dialNum atomic.Int32
+
+	srv, err := New(Config{
+		AllowedTargetsRaw: "10.0.1.3:5433",
+		DialTimeout:       10 * time.Second,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if dialNum.Add(1) <= 3 {
+				c1, c2 := net.Pipe()
+				// Keep c2 alive until closed so tunnels stay open.
+				go func() {
+					buf := make([]byte, 1024)
+					for {
+						if _, err := c2.Read(buf); err != nil {
+							return
+						}
+					}
+				}()
+				return c1, nil
+			}
+			close(inStalledDial)
+			<-ctx.Done()
+			close(dialCanceled)
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	wsURL := "ws" + ts.URL[len("http"):] + "/tunnel?host=10.0.1.3&port=5433"
+
+	// Open 3 WebSocket clients that NEVER read (so StatusGoingAway close handshake stalls).
+	clients := make([]*websocket.Conn, 3)
+	for i := range clients {
+		c, _, err := websocket.Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial client %d: %v", i, err)
+		}
+		defer c.CloseNow() //nolint:errcheck // test cleanup
+		clients[i] = c
+	}
+
+	// Launch a 4th request stalled inside dialUpstream.
+	stalledReqDone := make(chan struct{})
+	go func() {
+		defer close(stalledReqDone)
+		resp, err := http.DefaultClient.Do(newWSUpgradeRequest(ts.URL + "/tunnel?host=10.0.1.3&port=5433"))
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-inStalledDial
+
+	start := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	err = srv.Shutdown(shutCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on unresponsive peers, got %v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Shutdown hung %v on 3 unresponsive peers (serial CloseNow bug)", elapsed)
+	}
+	select {
+	case <-dialCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("Shutdown did not cancel in-flight dialUpstream")
+	}
+	<-stalledReqDone
+}
+
+func TestRelayServerCleanDBEOFAndClientCloseNoLinger(t *testing.T) {
+	t.Parallel()
+
+	// 1. Clean DB EOF after sending payload delivers payload + StatusNormalClosure cleanly.
+	dbEOFSrv, err := New(Config{
+		AllowedTargetsRaw: "10.0.1.3:5433",
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				_, _ = c2.Write([]byte("DB-FINAL"))
+				_ = c2.Close()
+			}()
+			return c1, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsEOF := httptest.NewServer(dbEOFSrv)
+	defer tsEOF.Close()
+	wsEOF, _, err := websocket.Dial(context.Background(), "ws"+tsEOF.URL[len("http"):]+"/tunnel?host=10.0.1.3&port=5433", nil)
+	if err != nil {
+		t.Fatalf("dial wsEOF: %v", err)
+	}
+	defer wsEOF.CloseNow() //nolint:errcheck // test cleanup
+
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRead()
+	_, msg, err := wsEOF.Read(readCtx)
+	if err != nil || string(msg) != "DB-FINAL" {
+		t.Fatalf("expected DB-FINAL before normal closure, got %q err=%v", string(msg), err)
+	}
+	_, _, closeErr := wsEOF.Read(readCtx)
+	if websocket.CloseStatus(closeErr) != websocket.StatusNormalClosure {
+		t.Fatalf("expected StatusNormalClosure after clean DB EOF, got status=%v err=%v", websocket.CloseStatus(closeErr), closeErr)
+	}
+
+	// 2. Client clean close tears down tunnel immediately without lingering 2s on an open DB socket.
+	upstreamClosed := make(chan struct{})
+	noLingerSrv, err := New(Config{
+		AllowedTargetsRaw: "10.0.1.3:5433",
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer close(upstreamClosed)
+				buf := make([]byte, 64)
+				for {
+					if _, rerr := c2.Read(buf); rerr != nil {
+						return
+					}
+				}
+			}()
+			return c1, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsLinger := httptest.NewServer(noLingerSrv)
+	defer tsLinger.Close()
+	wsClient, _, err := websocket.Dial(context.Background(), "ws"+tsLinger.URL[len("http"):]+"/tunnel?host=10.0.1.3&port=5433", nil)
+	if err != nil {
+		t.Fatalf("dial wsClient: %v", err)
+	}
+	start := time.Now()
+	_ = wsClient.Close(websocket.StatusNormalClosure, "done")
+	select {
+	case <-upstreamClosed:
+		if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
+			t.Fatalf("relay lingered %v after client closed WebSocket", elapsed)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("relay did not close upstream promptly after client WebSocket close")
+	}
+}
+
+func TestDialControlRestrictsResolvedIPsToAllowedTargets(t *testing.T) {
+	t.Parallel()
+
+	allowed, err := ParseAllowedTargets("10.0.1.3:5433,my-db.psc.goog:5433,[fd20::1]:3307")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := newDialControl(extractAllowedIPsByPort(allowed))
+
+	// Exact allowlisted IP:port passes.
+	if err := ctrl("tcp4", "10.0.1.3:5433", nil); err != nil {
+		t.Fatalf("expected allowlisted IPv4 target to pass, got %v", err)
+	}
+	if err := ctrl("tcp6", "[fd20::1]:3307", nil); err != nil {
+		t.Fatalf("expected allowlisted IPv6 target to pass, got %v", err)
+	}
+	// Another private VPC IP (e.g. poisoned PSC DNS response) is blocked!
+	if err := ctrl("tcp4", "10.0.1.99:5433", nil); !errors.Is(err, ErrBlockedIP) {
+		t.Fatalf("expected unallowlisted private VPC IP to fail with ErrBlockedIP, got %v", err)
+	}
+	// Wrong port for an allowlisted IP is also blocked when that port has an IP allowlist.
+	if err := ctrl("tcp4", "10.0.1.3:3307", nil); !errors.Is(err, ErrBlockedIP) {
+		t.Fatalf("expected cross-port IP resolution to fail with ErrBlockedIP, got %v", err)
+	}
 }

@@ -8,7 +8,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -20,7 +20,6 @@ import (
 const (
 	defaultDialTimeout = 10 * time.Second
 	defaultKeepAlive   = 30 * time.Second
-	drainGraceTimeout  = 2 * time.Second
 	wsReadLimitBytes   = 1 << 20 // 1 MiB bounded frame size for 50-way 256Mi Cloud Run concurrency.
 )
 
@@ -46,6 +45,8 @@ type Server struct {
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	dialTimeout time.Duration
 	mux         *http.ServeMux
+	dialBaseCtx context.Context
+	dialCancel  context.CancelFunc
 
 	mu       sync.Mutex
 	closing  bool
@@ -71,14 +72,18 @@ func New(cfg Config) (*Server, error) {
 	}
 	dialFn := cfg.DialContext
 	if dialFn == nil {
-		dialFn = newSafeDialer(dialTimeout, keepAlive).DialContext
+		dialFn = newSafeDialer(dialTimeout, keepAlive, extractAllowedIPsByPort(allowed)).DialContext
 	}
+
+	dialBaseCtx, dialCancel := context.WithCancel(context.Background())
 
 	s := &Server{
 		allowed:     allowed,
 		dialContext: dialFn,
 		dialTimeout: dialTimeout,
 		mux:         http.NewServeMux(),
+		dialBaseCtx: dialBaseCtx,
+		dialCancel:  dialCancel,
 		tunnels:     make(map[*activeTunnel]struct{}),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -123,11 +128,26 @@ func canonicalizeTargetEntry(entry string) (string, error) {
 	return net.JoinHostPort(canonHost, port), nil
 }
 
-func newSafeDialer(timeout, keepAlive time.Duration) *net.Dialer {
+func extractAllowedIPsByPort(allowed map[string]struct{}) map[uint16]map[netip.Addr]struct{} {
+	byPort := make(map[uint16]map[netip.Addr]struct{})
+	for target := range allowed {
+		ap, err := netip.ParseAddrPort(target)
+		if err != nil || !ap.IsValid() {
+			continue
+		}
+		if byPort[ap.Port()] == nil {
+			byPort[ap.Port()] = make(map[netip.Addr]struct{})
+		}
+		byPort[ap.Port()][ap.Addr()] = struct{}{}
+	}
+	return byPort
+}
+
+func newSafeDialer(timeout, keepAlive time.Duration, allowedByPort map[uint16]map[netip.Addr]struct{}) *net.Dialer {
 	return &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: keepAlive,
-		Control:   dialControl,
+		Control:   newDialControl(allowedByPort),
 	}
 }
 
@@ -156,6 +176,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	active := slices.Collect(maps.Keys(s.tunnels))
 	s.mu.Unlock()
 
+	// Immediately abort any in-flight upstream dials so HTTP shutdown is never starved.
+	s.dialCancel()
+
 	for _, t := range active {
 		go func(tun *activeTunnel) {
 			_ = tun.ws.Close(websocket.StatusGoingAway, "relay shutting down")
@@ -172,14 +195,26 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		for _, t := range active {
-			_ = t.ws.CloseNow()
-			_ = t.upstream.Close()
-			t.cancel()
-		}
+		forceCloseTunnels(active)
 		<-done
 		return ctx.Err()
 	}
+}
+
+func forceCloseTunnels(active []*activeTunnel) {
+	// Cancel tunnel contexts and close upstream DB sockets first across all tunnels
+	// so blocked wsConn.Read / io.Copy calls unblock immediately before CloseNow.
+	for _, t := range active {
+		t.cancel()
+		_ = t.upstream.Close()
+	}
+	var wg sync.WaitGroup
+	for _, t := range active {
+		wg.Go(func() {
+			_ = t.ws.CloseNow()
+		})
+	}
+	wg.Wait()
 }
 
 func (s *Server) isClosing() bool {
@@ -248,7 +283,10 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tunnelCtx, cancelTunnel := context.WithCancel(r.Context())
+	// Detach established tunnel lifetime from r.Context() so canceling HTTP
+	// BaseContext on SIGTERM aborts in-flight dials without interrupting
+	// Server.Shutdown's graceful StatusGoingAway close handshake.
+	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
 	defer cancelTunnel()
 
 	tunnel := &activeTunnel{ws: ws, upstream: upstream, cancel: cancelTunnel}
@@ -264,7 +302,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	// resets the read limit to -1 internally.
 	ws.SetReadLimit(wsReadLimitBytes)
 
-	bridgeRelayConns(wsConn, upstream)
+	bridgeRelayConns(ws, wsConn, upstream)
 }
 
 func validateWebSocketHandshake(r *http.Request) (int, string) {
@@ -274,11 +312,10 @@ func validateWebSocketHandshake(r *http.Request) (int, string) {
 		strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) == "" {
 		return http.StatusUpgradeRequired, "WebSocket upgrade required"
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
-			return http.StatusForbidden, "cross-origin WebSocket request denied"
-		}
+	// gcpg CLI never sends an Origin header; browsers always attach Origin on
+	// WebSocket upgrades, so rejecting any Origin header prevents CSWSH outright.
+	if len(r.Header.Values("Origin")) > 0 {
+		return http.StatusForbidden, "browser Origin header not permitted"
 	}
 	return 0, ""
 }
@@ -315,6 +352,8 @@ func (s *Server) isAllowedTarget(target string) bool {
 func (s *Server) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, s.dialTimeout)
 	defer cancel()
+	stop := context.AfterFunc(s.dialBaseCtx, cancel)
+	defer stop()
 	return s.dialContext(dialCtx, "tcp", target)
 }
 
@@ -330,34 +369,42 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-func bridgeRelayConns(wsConn, upstream net.Conn) {
+func bridgeRelayConns(ws *websocket.Conn, wsConn, upstream net.Conn) {
 	defer func() {
+		_ = ws.CloseNow()
 		_ = wsConn.Close()
 		_ = upstream.Close()
 	}()
 
 	var wg sync.WaitGroup
 
-	// upstream -> ws: if the DB closes or errors, tear down both sides immediately.
+	// upstream -> ws: on clean DB EOF send StatusNormalClosure BEFORE calling
+	// wsConn.Close() (which cancels readCtx and hard-closes the underlying socket).
+	// On error, tear down immediately via CloseNow without blocking on a handshake.
 	wg.Go(func() {
-		_, _ = io.Copy(wsConn, upstream)
+		_, err := io.Copy(wsConn, upstream)
+		if err == nil {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		} else {
+			_ = ws.CloseNow()
+		}
 		_ = wsConn.Close()
 		_ = upstream.Close()
 	})
 
-	// ws -> upstream: on error tear down both immediately; on clean EOF propagate
-	// CloseWrite and allow a brief drain grace for final DB packets to flush.
+	// ws -> upstream: a WebSocket EOF means the peer has already closed the
+	// WebSocket (there is no RFC 6455 half-close), so propagate TCP FIN if
+	// supported and tear down immediately instead of lingering on a closed WS.
 	wg.Go(func() {
 		_, err := io.Copy(upstream, wsConn)
-		if err != nil {
-			_ = wsConn.Close()
-			_ = upstream.Close()
-			return
+		if err == nil {
+			if cw, ok := upstream.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			}
 		}
-		if cw, ok := upstream.(closeWriter); ok {
-			_ = cw.CloseWrite()
-		}
-		_ = upstream.SetReadDeadline(time.Now().Add(drainGraceTimeout))
+		_ = upstream.Close()
+		_ = ws.CloseNow()
+		_ = wsConn.Close()
 	})
 
 	wg.Wait()
