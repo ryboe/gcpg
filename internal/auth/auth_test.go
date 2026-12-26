@@ -846,3 +846,24 @@ func TestAuthSecurityHardeningTokenURIRedirectIssuerAndUserinfo(t *testing.T) {
 		}
 	}
 }
+
+func TestMissingCredentialsErrorHints(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.json")
+
+	// 1. Missing default ADC suggests `gcloud auth application-default login`.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	if _, err := Load("", Options{DefaultADCPath: missing}); err == nil || !strings.Contains(err.Error(), "gcloud auth application-default login") {
+		t.Fatalf("expected ADC login hint for missing default ADC, got %v", err)
+	}
+
+	// 2. Missing config credentials_path suggests checking config.yaml, NOT ADC login.
+	if _, err := Load(missing, Options{}); err == nil || !strings.Contains(err.Error(), "credentials_path in config.yaml") || strings.Contains(err.Error(), "application-default login") {
+		t.Fatalf("expected config.yaml hint without ADC login for missing config path, got %v", err)
+	}
+
+	// 3. Missing GOOGLE_APPLICATION_CREDENTIALS suggests checking/unsetting env var, NOT ADC login.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", missing)
+	if _, err := Load("", Options{}); err == nil || !strings.Contains(err.Error(), "GOOGLE_APPLICATION_CREDENTIALS") || strings.Contains(err.Error(), "application-default login") {
+		t.Fatalf("expected GOOGLE_APPLICATION_CREDENTIALS hint without ADC login, got %v", err)
+	}
+}

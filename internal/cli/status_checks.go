@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -64,7 +65,7 @@ func credentialFixCommands(creds *auth.Credentials, configuredPath string) []str
 	if creds != nil && creds.Type == auth.TypeServiceAccount {
 		return nil
 	}
-	if creds == nil && configuredPath != "" {
+	if creds == nil && (configuredPath != "" || os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") != "") {
 		return nil
 	}
 	return []string{"gcloud auth application-default login"}

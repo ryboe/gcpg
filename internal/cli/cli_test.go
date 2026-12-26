@@ -739,7 +739,7 @@ func TestConfigCommandsEmptyAndCRUD(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &allListed); err != nil {
 		t.Fatalf("unmarshal config list JSON: %v", err)
 	}
-	wantROPort := tunnel.DefaultProxyPort("proj-a:us-west1:sql-2", "", "default_transaction_read_only=on\x00statement_timeout=30s")
+	wantROPort := tunnel.DefaultProxyPort("proj-a:us-west1:sql-2", "appdb", "", "default_transaction_read_only=on\x00statement_timeout=30s")
 	foundRO := false
 	for _, it := range allListed {
 		if it.Name == "my-sql-readonly" {
@@ -1436,8 +1436,8 @@ func TestConnectAndProxyOfflineSession(t *testing.T) {
 	}); code != 0 {
 		t.Fatalf("config add my-sql-ro failed: %s", errOut.String())
 	}
-	wantPort := tunnel.DefaultProxyPort("proj-a:us-west1:sql-1", adcPath, "default_transaction_read_only=on\x00statement_timeout=30s")
-	basePort := tunnel.DefaultProxyPort("proj-a:us-west1:sql-1", adcPath, "")
+	wantPort := tunnel.DefaultProxyPort("proj-a:us-west1:sql-1", "", adcPath, "default_transaction_read_only=on\x00statement_timeout=30s")
+	basePort := tunnel.DefaultProxyPort("proj-a:us-west1:sql-1", "", adcPath, "")
 	if wantPort == basePort {
 		t.Fatalf("expected distinct deterministic proxy port for pg_options entry, both got %d", wantPort)
 	}
@@ -2935,5 +2935,488 @@ func TestRunChildClientForwardsSIGINTWhenNonTTY(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("non-TTY runChildClient swallowed SIGINT and hung")
+	}
+}
+
+func TestUXFixesConnectProxyRelayStatusAndIsTTY(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	st := newBaseFakeGCPState()
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	// Configure two targets sharing the same URI differing only by default_db_name,
+	// plus one read-only target with pg_options.
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "app-a",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--db-name", "app_a",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add app-a failed: %s", errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "app-b",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--db-name", "app_b",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add app-b failed: %s", errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "sql-ro",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", adcPath,
+		"--pg-options", "default_transaction_read_only=on",
+	}); code != 0 {
+		t.Fatalf("config add sql-ro failed: %s", errOut.String())
+	}
+
+	// Deploy official pinned relay image for tests below.
+	officialImg := relay.OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "relay", "create", "sql-ro", "--image", officialImg,
+	}); code != 0 {
+		t.Fatalf("relay create failed: %s", errOut.String())
+	}
+
+	// UX #3a: shared-URI entries differing only by default_db_name get distinct deterministic proxy ports.
+	app, out, _ := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "config", "list", "--json"}); code != 0 {
+		t.Fatal("config list --json failed")
+	}
+	var listed []listItemJSON
+	if err := json.Unmarshal(out.Bytes(), &listed); err != nil {
+		t.Fatalf("unmarshal config list: %v", err)
+	}
+	ports := make(map[string]int, len(listed))
+	for _, it := range listed {
+		ports[it.Name] = it.ProxyPort
+	}
+	wantA := tunnel.DefaultProxyPort("proj-a:us-west1:sql-1", "app_a", adcPath, "")
+	wantB := tunnel.DefaultProxyPort("proj-a:us-west1:sql-1", "app_b", adcPath, "")
+	if ports["app-a"] != wantA || ports["app-b"] != wantB || wantA == wantB {
+		t.Fatalf("expected distinct ports for app-a (%d vs want %d) and app-b (%d vs want %d)", ports["app-a"], wantA, ports["app-b"], wantB)
+	}
+
+	// UX #3b: `proxy` binds loopback port BEFORE hitting GCP APIs (fails fast on busy/invalid port).
+	busyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close() //nolint:errcheck // test cleanup
+	busyPort := busyLn.Addr().(*net.TCPAddr).Port
+
+	var apiHits atomic.Int32
+	countingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		apiHits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer countingSrv.Close()
+
+	app, _, errOut = newTestApp(countingSrv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "proxy", "app-a", "--port", strconv.Itoa(busyPort),
+	}); code == 0 || !strings.Contains(errOut.String(), "port may be in use") {
+		t.Fatalf("expected busy port error, code=%d stderr=%q", code, errOut.String())
+	}
+	app, _, errOut = newTestApp(countingSrv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "proxy", "app-a", "--port", "70000",
+	}); code == 0 || !strings.Contains(errOut.String(), "invalid local port") {
+		t.Fatalf("expected invalid local port error, code=%d stderr=%q", code, errOut.String())
+	}
+	if hits := apiHits.Load(); hits != 0 {
+		t.Fatalf("proxy hit GCP API %d times despite invalid/busy local port, want 0", hits)
+	}
+
+	// UX #1: `--pg-options=""` clears configured pg_options in both `proxy` and `connect`.
+	pr, pw := io.Pipe()
+	proxyCtx, cancelProxy := context.WithCancel(context.Background())
+	defer cancelProxy()
+	startupCh := make(chan []byte, 2)
+	captureDialer := func(_ context.Context, _ *auth.Credentials, _ relay.DiscoveredTarget, _ gcp.CloudRunService) (*tunnel.ConnectorDialer, error) {
+		return tunnel.NewCustomConnectorDialer(func(_ context.Context) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close() //nolint:errcheck // net.Pipe cleanup
+				var hdr [8]byte
+				if _, err := io.ReadFull(c2, hdr[:]); err != nil {
+					return
+				}
+				n := int(hdr[2])<<8 | int(hdr[3])
+				full := make([]byte, n)
+				copy(full[:8], hdr[:])
+				if n > 8 {
+					if _, err := io.ReadFull(c2, full[8:]); err != nil {
+						return
+					}
+				}
+				startupCh <- full
+				_, _ = c2.Write([]byte("OK\n"))
+			}()
+			return c1, nil
+		}, nil), nil
+	}
+
+	proxyApp, _, proxyErrOut := newTestApp(srv, "", false)
+	proxyApp.Stdout = pw
+	proxyApp.ConnectorDialer = captureDialer
+	proxyDone := make(chan int, 1)
+	go func() {
+		defer pw.Close() //nolint:errcheck // io.Pipe cleanup
+		proxyDone <- proxyApp.Run(proxyCtx, []string{"--config", cfgPath, "proxy", "sql-ro", "--pg-options=", "--port", "0"})
+	}()
+	reader := bufio.NewReader(pr)
+	var banner strings.Builder
+	var boundProxyPort int
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading proxy banner failed (stderr=%q): %v", proxyErrOut.String(), err)
+		}
+		banner.WriteString(line)
+		if strings.HasPrefix(line, "Listening on 127.0.0.1:") {
+			pStr := strings.TrimSpace(strings.TrimPrefix(line, "Listening on 127.0.0.1:"))
+			boundProxyPort, _ = strconv.Atoi(pStr)
+		}
+		if strings.Contains(line, "sslmode:") {
+			break
+		}
+	}
+	if strings.Contains(banner.String(), "pg_options:") {
+		t.Fatalf("proxy --pg-options=\"\" should omit pg_options banner line, got:\n%s", banner.String())
+	}
+	conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(boundProxyPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	_, _ = conn.Write(buildTestPGStartup("dev@example.com", "postgres"))
+	_, _ = io.ReadAll(conn)
+	_ = conn.Close()
+	cancelProxy()
+	<-proxyDone
+	gotProxyStartup := <-startupCh
+	if bytes.Contains(gotProxyStartup, []byte("default_transaction_read_only")) {
+		t.Fatalf("proxy --pg-options=\"\" did not clear configured pg_options: %q", gotProxyStartup)
+	}
+
+	// Verify `connect --pg-options=""` also clears configured pg_options using
+	// a pure-Go helper subprocess (no external python3/psql dependency).
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+	connApp, _, connErrOut := newTestApp(srv, "", false)
+	connApp.ConnectorDialer = captureDialer
+	if code := connApp.Run(context.Background(), []string{
+		"--config", cfgPath, "connect", "sql-ro", "--pg-options=", "--",
+		"/bin/sh", "-c", `GCPG_HELPER_PG_PROBE=1 exec "$1" -test.run=^TestHelperPGProbe$`, "_", testExe,
+	}); code != 0 {
+		t.Fatalf("connect --pg-options=\"\" failed: code=%d stderr=%q", code, connErrOut.String())
+	}
+	gotConnectStartup := <-startupCh
+	if bytes.Contains(gotConnectStartup, []byte("default_transaction_read_only")) {
+		t.Fatalf("connect --pg-options=\"\" did not clear configured pg_options: %q", gotConnectStartup)
+	}
+
+	// UX #2: unknown space-separated flags in `connect` report unknown flag (not `--` error),
+	// while bare trailing client commands still recommend `--`.
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"connect", "sql-ro", "--port", "5432"}); code != 2 || !strings.Contains(errOut.String(), "unknown flag --port") || strings.Contains(errOut.String(), "use '--'") {
+		t.Fatalf("expected unknown flag --port error, code=%d stderr=%q", code, errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"connect", "sql-ro", "--dbname", "app"}); code != 2 || !strings.Contains(errOut.String(), "unknown flag --dbname") {
+		t.Fatalf("expected unknown flag --dbname error, code=%d stderr=%q", code, errOut.String())
+	}
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"connect", "sql-ro", "psql", "-c", "SELECT 1"}); code != 2 || !strings.Contains(errOut.String(), "use '--'") {
+		t.Fatalf("expected `--` hint for bare trailing psql command, code=%d stderr=%q", code, errOut.String())
+	}
+
+	// UX #5: dev builds show clear non-warning note in `relay status` and JSON exposes image_pinned/image_custom_mirror.
+	devApp, devOut, devErr := newTestApp(srv, "", false)
+	devApp.OfficialPinnedImage = relay.DefaultPinnedImage
+	if code := devApp.Run(context.Background(), []string{"--config", cfgPath, "relay", "status", "sql-ro"}); code != 0 {
+		t.Fatalf("relay status (dev build) failed: code=%d stderr=%q", code, devErr.String())
+	}
+	if !strings.Contains(devOut.String(), "pinned official image (dev build; latest digest unknown)") || strings.Contains(devOut.String(), "outdated official image") {
+		t.Fatalf("unexpected dev-build relay status output:\n%s", devOut.String())
+	}
+	devApp, devOut, _ = newTestApp(srv, "", false)
+	devApp.OfficialPinnedImage = relay.DefaultPinnedImage
+	if code := devApp.Run(context.Background(), []string{"--config", cfgPath, "relay", "status", "sql-ro", "--json"}); code != 0 {
+		t.Fatal("relay status --json failed")
+	}
+	var rsJSON relayStatusJSON
+	if err := json.Unmarshal(devOut.Bytes(), &rsJSON); err != nil {
+		t.Fatalf("unmarshal relay status JSON: %v", err)
+	}
+	if !rsJSON.ImagePinned || rsJSON.ImageUpToDate || rsJSON.ImageCustomMirror {
+		t.Fatalf("unexpected relay status JSON image flags: pinned=%v upToDate=%v mirror=%v", rsJSON.ImagePinned, rsJSON.ImageUpToDate, rsJSON.ImageCustomMirror)
+	}
+
+	relApp, relOut, _ := newTestApp(srv, "", false)
+	relApp.OfficialPinnedImage = relay.OfficialImageRepo + "@sha256:" + strings.Repeat("b", 64)
+	if code := relApp.Run(context.Background(), []string{"--config", cfgPath, "relay", "status", "sql-ro"}); code != 0 {
+		t.Fatal("relay status (release build) failed")
+	}
+	if !strings.Contains(relOut.String(), "outdated official image") {
+		t.Fatalf("expected release-build outdated official image warning, got:\n%s", relOut.String())
+	}
+
+	// UX #7: `gcpg status` deduplicates identical fix commands across targets.
+	var statusBuf bytes.Buffer
+	statusApp := &App{Stdout: &statusBuf, Stderr: io.Discard}
+	statusResults := []statusResultJSON{
+		{
+			Name: "db-1", Type: "cloudsql", Ready: false,
+			Checks: []statusCheckJSON{
+				{Name: "credentials", OK: false, Detail: "missing", FixCommands: []string{"gcloud auth application-default login"}},
+				{Name: "iam", OK: false, Detail: "missing", FixCommands: []string{"gcloud projects add-iam-policy-binding proj-a --role=roles/cloudsql.client"}},
+			},
+		},
+		{
+			Name: "db-2", Type: "cloudsql", Ready: false,
+			Checks: []statusCheckJSON{
+				{Name: "credentials", OK: false, Detail: "missing", FixCommands: []string{"gcloud auth application-default login"}},
+				{Name: "iam", OK: false, Detail: "missing", FixCommands: []string{"gcloud projects add-iam-policy-binding proj-a --role=roles/cloudsql.client"}},
+			},
+		},
+		{
+			Name: "db-3", Type: "alloydb", Ready: false,
+			Checks: []statusCheckJSON{
+				{Name: "credentials", OK: false, Detail: "missing", FixCommands: []string{"gcloud auth application-default login"}},
+				{Name: "relay", OK: false, Detail: "missing", FixCommands: []string{"gcpg relay create db-3"}},
+			},
+		},
+	}
+	if err := renderStatusHuman(statusApp, statusResults); err != nil {
+		t.Fatalf("renderStatusHuman failed: %v", err)
+	}
+	gotStatus := statusBuf.String()
+	if strings.Count(gotStatus, "gcloud auth application-default login") != 1 || !strings.Contains(gotStatus, "[all/credentials] gcloud auth application-default login") {
+		t.Fatalf("expected deduplicated [all/credentials] fix command, got:\n%s", gotStatus)
+	}
+	if strings.Count(gotStatus, "roles/cloudsql.client") != 1 || !strings.Contains(gotStatus, "[db-1, db-2/iam] gcloud projects add-iam-policy-binding proj-a --role=roles/cloudsql.client") {
+		t.Fatalf("expected deduplicated [db-1, db-2/iam] fix command, got:\n%s", gotStatus)
+	}
+	if !strings.Contains(gotStatus, "[db-3/relay] gcpg relay create db-3") {
+		t.Fatalf("expected [db-3/relay] fix command, got:\n%s", gotStatus)
+	}
+
+	// UX #8: App.IsTTY inspects App.Stdin rather than process-global os.Stdin.
+	defApp := DefaultApp("v1", "abc")
+	defApp.Stdin = strings.NewReader("y\n")
+	if defApp.IsTTY() {
+		t.Fatal("DefaultApp.IsTTY() must return false when Stdin is overridden to a non-TTY reader")
+	}
+	litApp := &App{Stdin: strings.NewReader("y\n")}
+	litApp.ensureDefaults()
+	if litApp.IsTTY() {
+		t.Fatal("App.ensureDefaults().IsTTY() must return false for non-TTY Stdin")
+	}
+}
+
+func TestCredentialFixCommandsRespectsEnvVar(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/nonexistent/sa.json")
+	if cmds := credentialFixCommands(nil, ""); len(cmds) != 0 {
+		t.Fatalf("expected no ADC login hint when GOOGLE_APPLICATION_CREDENTIALS is set, got %v", cmds)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	if cmds := credentialFixCommands(nil, ""); len(cmds) != 1 || cmds[0] != "gcloud auth application-default login" {
+		t.Fatalf("expected ADC login hint when no custom path or env var is set, got %v", cmds)
+	}
+}
+
+func TestHelperPGProbe(t *testing.T) {
+	if os.Getenv("GCPG_HELPER_PG_PROBE") != "1" {
+		return
+	}
+	conn, err := net.DialTimeout("tcp4", net.JoinHostPort(os.Getenv("PGHOST"), os.Getenv("PGPORT")), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial PGHOST:PGPORT failed: %v", err)
+	}
+	defer conn.Close() //nolint:errcheck // test cleanup
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write(buildTestPGStartup(os.Getenv("PGUSER"), os.Getenv("PGDATABASE"))); err != nil {
+		t.Fatalf("write StartupMessage failed: %v", err)
+	}
+	_, _ = io.ReadAll(conn)
+}
+
+func TestOperationalCLIOrphanedRelayShadowingAndVPCFlags(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	adcPath := writeTestADC(t, dir, 0o600)
+
+	st := newBaseFakeGCPState()
+	// Add a higher-priority shadowing egress rule on vpc-main so `relay create` warns.
+	st.effectiveFW.Firewalls = []gcp.Firewall{
+		{
+			Name:       "allow-all-egress-prio-50",
+			Network:    "projects/proj-a/global/networks/vpc-main",
+			Direction:  "EGRESS",
+			Priority:   50,
+			TargetTags: []string{"gcpg-relay-vpc-main"},
+			Allowed:    []gcp.FirewallRule{{IPProtocol: "all"}},
+		},
+	}
+	srv := newFakeGCPServer(t, st)
+	defer srv.Close()
+
+	app, _, errOut := newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "config", "add", "my-sql",
+		"--connection-uri", "proj-a:us-west1:sql-1",
+		"--credentials-path", adcPath,
+	}); code != 0 {
+		t.Fatalf("config add failed: %s", errOut.String())
+	}
+
+	// 1. `relay create` emits non-fatal shadowing warning on stderr.
+	img := relay.OfficialImageRepo + "@sha256:" + strings.Repeat("a", 64)
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "create", "my-sql", "--image", img}); code != 0 {
+		t.Fatalf("relay create failed: code=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "allow-all-egress-prio-50") {
+		t.Fatalf("expected relay create stderr shadowing warning, got %q", errOut.String())
+	}
+
+	// 2. Delete the DB instance in GCP (simulating orphaned relay after DB deletion).
+	st.mu.Lock()
+	delete(st.sqlInstances, "sql-1")
+	st.effectiveFW.Firewalls = nil
+	st.mu.Unlock()
+
+	// DB-target lookup now 404s, while explicit --project/--region/--vpc succeeds!
+	app, _, errOut = newTestApp(srv, "", false)
+	if code := app.Run(context.Background(), []string{"--config", cfgPath, "relay", "status", "my-sql"}); code == 0 {
+		t.Fatal("expected relay status <deleted-db> to fail")
+	}
+
+	app, out, errOut := newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "relay", "status",
+		"--project", "proj-a", "--region", "us-west1", "--vpc", "vpc-main", "--json",
+	}); code != 0 {
+		t.Fatalf("orphaned relay status --json failed: code=%d stderr=%q", code, errOut.String())
+	}
+	var rs relayStatusJSON
+	if err := json.Unmarshal(out.Bytes(), &rs); err != nil {
+		t.Fatalf("unmarshal orphaned relay status JSON: %v", err)
+	}
+	if rs.Service != "gcpg-relay-vpc-main" || rs.VPC != "vpc-main" || rs.Status != "READY" {
+		t.Fatalf("unexpected orphaned relay status JSON: %+v", rs)
+	}
+
+	// 3. Invalid selector combinations on relay status / destroy fail clearly.
+	for _, badArgs := range [][]string{
+		{"--config", cfgPath, "relay", "status"},
+		{"--config", cfgPath, "relay", "status", "my-sql", "--vpc", "vpc-main"},
+		{"--config", cfgPath, "relay", "status", "--project", "proj-a"},
+		{"--config", cfgPath, "relay", "destroy"},
+		{"--config", cfgPath, "relay", "destroy", "my-sql", "--project", "proj-a", "--region", "us-west1", "--vpc", "vpc-main"},
+		{"--config", cfgPath, "relay", "destroy", "--project", "proj-a", "--region", "us-west1"},
+	} {
+		app, _, errOut = newTestApp(srv, "", false)
+		if code := app.Run(context.Background(), badArgs); code == 0 {
+			t.Fatalf("expected selector error for %v, got code 0", badArgs)
+		}
+	}
+
+	// 4. Orphaned `relay destroy --project --region --vpc --force` removes service & firewalls,
+	//    and re-running is an idempotent no-op.
+	app, out, errOut = newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "relay", "destroy",
+		"--project", "proj-a", "--region", "us-west1", "--vpc", "vpc-main", "--force",
+	}); code != 0 {
+		t.Fatalf("orphaned relay destroy failed: code=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Destroyed Cloud Run relay gcpg-relay-vpc-main") {
+		t.Fatalf("unexpected orphaned relay destroy stdout: %q", out.String())
+	}
+	st.mu.Lock()
+	remServices := len(st.runServices)
+	remFirewalls := len(st.firewalls)
+	st.mu.Unlock()
+	if remServices != 0 || remFirewalls != 0 {
+		t.Fatalf("expected 0 services and 0 firewalls after orphaned destroy, got services=%d firewalls=%d", remServices, remFirewalls)
+	}
+
+	app, out, errOut = newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "relay", "destroy",
+		"--project", "proj-a", "--region", "us-west1", "--vpc", "vpc-main", "--force",
+	}); code != 0 || !strings.Contains(out.String(), "already absent; nothing to destroy") {
+		t.Fatalf("expected idempotent no-op on second orphaned destroy, code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 5. `relay create <psc-db> --vpc <vpc>` disambiguates multi-VPC PSC targets.
+	st.mu.Lock()
+	st.sqlInstances["sql-multi-psc"] = gcp.CloudSQLInstance{
+		Name:                     "sql-multi-psc",
+		Region:                   "us-west1",
+		State:                    "RUNNABLE",
+		DatabaseVersion:          "POSTGRES_18",
+		PSCServiceAttachmentLink: "projects/prod/regions/us-west1/serviceAttachments/sa-multi",
+	}
+	st.forwardingRules = append(st.forwardingRules,
+		gcp.ForwardingRule{
+			Name:                "fr-multi-a",
+			Network:             "projects/proj-a/global/networks/vpc-main",
+			Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-multi",
+			IPAddress:           "10.0.1.30",
+			PSCConnectionStatus: "ACCEPTED",
+		},
+		gcp.ForwardingRule{
+			Name:                "fr-multi-b",
+			Network:             "projects/proj-a/global/networks/vpc-alt",
+			Target:              "projects/prod/regions/us-west1/serviceAttachments/sa-multi",
+			IPAddress:           "10.0.2.30",
+			PSCConnectionStatus: "ACCEPTED",
+		},
+	)
+	st.subnets = append(st.subnets, gcp.Subnetwork{
+		Name:        "alt-sub",
+		Network:     "projects/proj-a/global/networks/vpc-alt",
+		IPCidrRange: "10.0.2.0/24",
+		StackType:   "IPV4_ONLY",
+	})
+	st.mu.Unlock()
+
+	app, _, errOut = newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "relay", "create", "proj-a:us-west1:sql-multi-psc", "--image", img,
+	}); code == 0 || !strings.Contains(errOut.String(), "--vpc=") {
+		t.Fatalf("expected multi-VPC PSC error without --vpc, code=%d stderr=%q", code, errOut.String())
+	}
+
+	app, out, errOut = newTestApp(srv, "", false)
+	app.AuthOptions.DefaultADCPath = adcPath
+	if code := app.Run(context.Background(), []string{
+		"--config", cfgPath, "relay", "create", "proj-a:us-west1:sql-multi-psc", "--vpc", "vpc-alt", "--image", img,
+	}); code != 0 {
+		t.Fatalf("expected relay create --vpc vpc-alt to succeed, code=%d stderr=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "gcpg-relay-vpc-alt") {
+		t.Fatalf("expected relay in vpc-alt, got stdout:\n%s", out.String())
 	}
 }

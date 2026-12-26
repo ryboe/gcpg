@@ -20,6 +20,7 @@ import (
 	"github.com/ryboe/gcpg/internal/relay"
 	"github.com/ryboe/gcpg/internal/shellquote"
 	"github.com/ryboe/gcpg/internal/tunnel"
+	"github.com/ryboe/gcpg/internal/uri"
 )
 
 // ExitCodeError lets command handlers return a specific exit code while still
@@ -61,7 +62,7 @@ type App struct {
 
 // DefaultApp builds an App wired to standard OS streams.
 func DefaultApp(version, commit string) *App {
-	return &App{
+	a := &App{
 		Version:             version,
 		Commit:              commit,
 		OfficialPinnedImage: relay.DefaultPinnedImage,
@@ -69,13 +70,22 @@ func DefaultApp(version, commit string) *App {
 		Stdin:               os.Stdin,
 		Stdout:              os.Stdout,
 		Stderr:              os.Stderr,
-		IsTTY:               stdinIsTerminal,
 		IsOutputTTY:         writerIsTerminal,
 	}
+	a.IsTTY = a.stdinIsTerminal
+	return a
 }
 
-func stdinIsTerminal() bool {
-	return fdIsTerminal(os.Stdin.Fd())
+func (a *App) stdinIsTerminal() bool {
+	return readerIsTerminal(a.Stdin)
+}
+
+func readerIsTerminal(r io.Reader) bool {
+	f, ok := r.(fdHolder)
+	if !ok {
+		return false
+	}
+	return fdIsTerminal(f.Fd())
 }
 
 type rootCLI struct {
@@ -211,6 +221,10 @@ type targetContext struct {
 }
 
 func (rc *runContext) loadDiscoveredTarget(rawTarget string, warnPerms bool) (targetContext, error) {
+	return rc.loadDiscoveredTargetWithOptions(rawTarget, warnPerms, relay.DiscoverOptions{})
+}
+
+func (rc *runContext) loadDiscoveredTargetWithOptions(rawTarget string, warnPerms bool, opts relay.DiscoverOptions) (targetContext, error) {
 	loaded, rt, err := rc.resolveTarget(rawTarget)
 	if err != nil {
 		return targetContext{}, err
@@ -223,7 +237,7 @@ func (rc *runContext) loadDiscoveredTarget(rawTarget string, warnPerms bool) (ta
 		warnCredPermissions(rc.app, creds)
 	}
 	client := rc.newGCPClient(creds)
-	dt, err := relay.DiscoverTarget(rc.ctx, client, rt.URI)
+	dt, err := relay.DiscoverTargetWithOptions(rc.ctx, client, rt.URI, opts)
 	if err != nil {
 		return targetContext{}, err
 	}
@@ -233,6 +247,41 @@ func (rc *runContext) loadDiscoveredTarget(rawTarget string, warnPerms bool) (ta
 		Creds:      creds,
 		Client:     client,
 		Discovered: dt,
+	}, nil
+}
+
+func (rc *runContext) loadRelayByVPC(project, region, vpc string, warnPerms bool) (targetContext, error) {
+	if err := uri.ValidateProjectID(project); err != nil {
+		return targetContext{}, err
+	}
+	if err := uri.ValidateResourceSegment("region", region); err != nil {
+		return targetContext{}, err
+	}
+	if err := uri.ValidateResourceSegment("vpc", vpc); err != nil {
+		return targetContext{}, err
+	}
+	creds, err := rc.loadCredentials("")
+	if err != nil {
+		return targetContext{}, err
+	}
+	if warnPerms {
+		warnCredPermissions(rc.app, creds)
+	}
+	loaded, _ := rc.loadConfig()
+	client := rc.newGCPClient(creds)
+	projNum := relay.ResolveProjectNumberBestEffort(rc.ctx, client, project)
+	return targetContext{
+		Loaded: loaded,
+		Creds:  creds,
+		Client: client,
+		Discovered: relay.DiscoveredTarget{
+			Target: uri.Target{
+				Project: project,
+				Region:  region,
+			},
+			ProjectNumber: projNum,
+			VPC:           vpc,
+		},
 	}, nil
 }
 
@@ -247,7 +296,7 @@ func (a *App) ensureDefaults() {
 		a.Stderr = os.Stderr
 	}
 	if a.IsTTY == nil {
-		a.IsTTY = stdinIsTerminal
+		a.IsTTY = a.stdinIsTerminal
 	}
 	if a.IsOutputTTY == nil {
 		a.IsOutputTTY = writerIsTerminal
@@ -296,8 +345,7 @@ func splitAndValidateConnectArgs(args []string) (cleaned, clientArgs []string, e
 		}
 	}
 
-	posCount := countConnectPositionals(beforeDash[connectIdx+1:])
-	if posCount > 1 {
+	if hasExtraConnectPositionals(beforeDash[connectIdx+1:]) {
 		return nil, nil, errors.New("unexpected positional arguments after <target>: use '--' before an explicit client command (e.g. gcpg connect <target> -- psql ...)")
 	}
 	return beforeDash, clientArgs, nil
@@ -324,20 +372,44 @@ func findConnectSubcommand(args []string) int {
 	return -1
 }
 
-func countConnectPositionals(subArgs []string) int {
-	count := 0
+func isKnownConnectFlag(arg string) (known, takesValue bool) {
+	switch arg {
+	case "--db-name", "--pg-options", "--config":
+		return true, true
+	case "-h", "--help", "--version":
+		return true, false
+	}
+	for _, prefix := range []string{"--db-name=", "--pg-options=", "--config="} {
+		if strings.HasPrefix(arg, prefix) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func hasExtraConnectPositionals(subArgs []string) bool {
+	posCount := 0
 	for i := 0; i < len(subArgs); i++ {
 		a := subArgs[i]
-		if a == "--db-name" || a == "--pg-options" || a == "--config" {
-			i++
+		if strings.HasPrefix(a, "-") && a != "-" {
+			known, takesValue := isKnownConnectFlag(a)
+			if !known {
+				// Delegate unknown flags to Kong so space-separated flag values
+				// (e.g. `gcpg connect my-db --port 5432`) report unknown flags
+				// instead of an extra-positional `--` error.
+				return false
+			}
+			if takesValue {
+				i++
+			}
 			continue
 		}
-		if strings.HasPrefix(a, "-") {
-			continue
+		posCount++
+		if posCount > 1 {
+			return true
 		}
-		count++
 	}
-	return count
+	return false
 }
 
 func writeJSON(w io.Writer, v any) error {

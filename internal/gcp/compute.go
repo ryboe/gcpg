@@ -104,9 +104,10 @@ type EffectiveFirewallPolicyRule struct {
 }
 
 type computeOperation struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Error  *struct {
+	Name                string `json:"name"`
+	Status              string `json:"status"`
+	HTTPErrorStatusCode int    `json:"httpErrorStatusCode,omitzero"`
+	Error               *struct {
 		Errors []struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
@@ -244,14 +245,49 @@ func (c *Client) waitGlobalComputeOp(ctx context.Context, project string, op com
 	}
 	endpoint := fmt.Sprintf("%s/compute/v1/projects/%s/global/operations/%s",
 		c.endpoints.Compute, url.PathEscape(project), url.PathEscape(op.Name))
-	return pollOperation(ctx, c, endpoint, project, func(cur computeOperation) bool { return cur.Status == "DONE" }, checkComputeOpError)
+	_, err := pollOperation(ctx, c, endpoint, project, func(cur computeOperation) bool { return cur.Status == "DONE" }, checkComputeOpError)
+	return err
 }
 
 func checkComputeOpError(op computeOperation) error {
 	if op.Error == nil || len(op.Error.Errors) == 0 {
 		return nil
 	}
-	e := op.Error.Errors[0]
-	return fmt.Errorf("compute operation %s failed (%s): %s",
-		shellquote.Sanitize(op.Name), shellquote.Sanitize(e.Code), shellquote.Sanitize(e.Message))
+	first := op.Error.Errors[0]
+	reasons := make([]string, 0, len(op.Error.Errors))
+	for _, e := range op.Error.Errors {
+		if e.Code != "" {
+			reasons = append(reasons, e.Code)
+		}
+	}
+	statusCode := op.HTTPErrorStatusCode
+	if statusCode == 0 {
+		statusCode = computeErrorCodeToHTTPStatus(first.Code)
+	}
+	apiErr := &APIError{
+		StatusCode: statusCode,
+		Reason:     first.Code,
+		Reasons:    reasons,
+		Message:    first.Message,
+	}
+	return fmt.Errorf("compute operation %s failed: %w", shellquote.Sanitize(op.Name), apiErr)
+}
+
+func computeErrorCodeToHTTPStatus(code string) int {
+	switch code {
+	case "RESOURCE_ALREADY_EXISTS", "ALREADY_EXISTS", "CONFLICT":
+		return http.StatusConflict
+	case "RESOURCE_NOT_FOUND", "NOT_FOUND":
+		return http.StatusNotFound
+	case "CONDITION_NOT_MET", "PRECONDITION_FAILED":
+		return http.StatusPreconditionFailed
+	case "FORBIDDEN", "PERMISSION_DENIED", "ACCESS_NOT_CONFIGURED", "SERVICE_DISABLED":
+		return http.StatusForbidden
+	case "QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED":
+		return http.StatusTooManyRequests
+	case "INVALID_FIELD_VALUE", "INVALID_USAGE", "BAD_REQUEST":
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
 }

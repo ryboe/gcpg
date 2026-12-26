@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -249,13 +250,14 @@ func renderStatusHuman(app *App, results []statusResultJSON) error {
 	if err := writeTable(w, statusHeaders(), rows); err != nil {
 		return err
 	}
-	if len(fixes) > 0 {
+	grouped := groupStatusFixes(fixes)
+	if len(grouped) > 0 {
 		_, _ = fmt.Fprintf(w, "\n%s\n", app.formatBold(w, "Suggested fix commands:"))
-		for _, fx := range fixes {
-			tag := app.formatDim(w, fmt.Sprintf("[%s/%s]", shellquote.Sanitize(fx.label), shellquote.Sanitize(fx.check)))
+		for _, fx := range grouped {
+			tag := app.formatDim(w, formatStatusFixTag(fx, len(results)))
 			_, _ = fmt.Fprintf(w, "  %s %s\n", tag, shellquote.Sanitize(fx.cmd))
 		}
-		if hasDatabaseFlagsFix(fixes) {
+		if hasDatabaseFlagsFix(grouped) {
 			warn := app.formatWarning(w, "Warning: --database-flags restarts the database instance (and Cloud SQL read replicas) and replaces all flags with this snapshot; update via Terraform/IaC if managed there.")
 			_, _ = fmt.Fprintf(w, "  %s\n", warn)
 		}
@@ -265,7 +267,45 @@ func renderStatusHuman(app *App, results []statusResultJSON) error {
 	return nil
 }
 
-func hasDatabaseFlagsFix(fixes []statusFixEntry) bool {
+type groupedStatusFix struct {
+	labels []string
+	checks []string
+	cmd    string
+}
+
+func groupStatusFixes(fixes []statusFixEntry) []groupedStatusFix {
+	if len(fixes) == 0 {
+		return nil
+	}
+	var out []groupedStatusFix
+	idxByCmd := make(map[string]int, len(fixes))
+	for _, fx := range fixes {
+		idx, exists := idxByCmd[fx.cmd]
+		if !exists {
+			idx = len(out)
+			idxByCmd[fx.cmd] = idx
+			out = append(out, groupedStatusFix{cmd: fx.cmd})
+		}
+		if !slices.Contains(out[idx].labels, fx.label) {
+			out[idx].labels = append(out[idx].labels, fx.label)
+		}
+		if !slices.Contains(out[idx].checks, fx.check) {
+			out[idx].checks = append(out[idx].checks, fx.check)
+		}
+	}
+	return out
+}
+
+func formatStatusFixTag(g groupedStatusFix, totalTargets int) string {
+	labelsPart := sanitizeJoin(g.labels, ", ")
+	if totalTargets > 1 && len(g.labels) == totalTargets {
+		labelsPart = "all"
+	}
+	checksPart := sanitizeJoin(g.checks, ", ")
+	return fmt.Sprintf("[%s/%s]", labelsPart, checksPart)
+}
+
+func hasDatabaseFlagsFix(fixes []groupedStatusFix) bool {
 	for _, fx := range fixes {
 		if strings.Contains(fx.cmd, "--database-flags=") {
 			return true

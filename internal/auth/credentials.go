@@ -105,32 +105,52 @@ func resolveCredentialPath(
 	return resolveCredentialPathWithDefault(configCredsPath, "", getenv, userHome)
 }
 
+type credentialSource int
+
+const (
+	credSourceDefaultADC credentialSource = iota
+	credSourceEnvVar
+	credSourceConfigPath
+)
+
 func resolveCredentialPathWithDefault(
 	configCredsPath, defaultADCPath string,
 	getenv func(string) string,
 	userHome func() (string, error),
 ) (string, error) {
+	path, _, err := resolveCredentialLocation(configCredsPath, defaultADCPath, getenv, userHome)
+	return path, err
+}
+
+func resolveCredentialLocation(
+	configCredsPath, defaultADCPath string,
+	getenv func(string) string,
+	userHome func() (string, error),
+) (string, credentialSource, error) {
 	if envPath := getenv("GOOGLE_APPLICATION_CREDENTIALS"); envPath != "" {
-		return expandHomeWith(envPath, userHome)
+		path, err := expandHomeWith(envPath, userHome)
+		return path, credSourceEnvVar, err
 	}
 	if configCredsPath != "" {
-		return expandHomeWith(configCredsPath, userHome)
+		path, err := expandHomeWith(configCredsPath, userHome)
+		return path, credSourceConfigPath, err
 	}
 	if defaultADCPath != "" {
-		return expandHomeWith(defaultADCPath, userHome)
+		path, err := expandHomeWith(defaultADCPath, userHome)
+		return path, credSourceDefaultADC, err
 	}
 	if cfgDir := getenv("CLOUDSDK_CONFIG"); cfgDir != "" {
 		expanded, err := expandHomeWith(cfgDir, userHome)
 		if err != nil {
-			return "", err
+			return "", credSourceDefaultADC, err
 		}
-		return filepath.Join(expanded, "application_default_credentials.json"), nil
+		return filepath.Join(expanded, "application_default_credentials.json"), credSourceDefaultADC, nil
 	}
 	home, err := userHome()
 	if err != nil {
-		return "", fmt.Errorf("resolve home directory for default ADC: %w", err)
+		return "", credSourceDefaultADC, fmt.Errorf("resolve home directory for default ADC: %w", err)
 	}
-	return filepath.Join(home, ".config", "gcloud", "application_default_credentials.json"), nil
+	return filepath.Join(home, ".config", "gcloud", "application_default_credentials.json"), credSourceDefaultADC, nil
 }
 
 func expandHomeWith(path string, userHome func() (string, error)) (string, error) {
@@ -151,11 +171,11 @@ func expandHomeWith(path string, userHome func() (string, error)) (string, error
 // It inspects file.Stat() on the open descriptor and records a non-blocking
 // permission warning if mode.Perm()&0o077 != 0.
 func Load(configCredsPath string, opts Options) (*Credentials, error) {
-	path, err := resolveCredentialPathWithDefault(configCredsPath, opts.DefaultADCPath, os.Getenv, os.UserHomeDir)
+	path, source, err := resolveCredentialLocation(configCredsPath, opts.DefaultADCPath, os.Getenv, os.UserHomeDir)
 	if err != nil {
 		return nil, err
 	}
-	data, warnMsg, fixCmd, err := readCredentialFile(path)
+	data, warnMsg, fixCmd, err := readCredentialFile(path, source)
 	if err != nil {
 		return nil, err
 	}
@@ -168,11 +188,11 @@ func Load(configCredsPath string, opts Options) (*Credentials, error) {
 	return creds, nil
 }
 
-func readCredentialFile(path string) (data []byte, warnMsg, fixCmd string, err error) {
+func readCredentialFile(path string, source credentialSource) (data []byte, warnMsg, fixCmd string, err error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, "", "", fmt.Errorf("credentials file %s not found; run: gcloud auth application-default login", shellquote.Sanitize(path))
+			return nil, "", "", formatMissingCredentialsError(path, source)
 		}
 		return nil, "", "", fmt.Errorf("open credentials file %s: %w", shellquote.Sanitize(path), err)
 	}
@@ -203,6 +223,18 @@ func readCredentialFile(path string) (data []byte, warnMsg, fixCmd string, err e
 		return nil, "", "", fmt.Errorf("credentials file %s exceeds maximum size", shellquote.Sanitize(path))
 	}
 	return raw, warnMsg, fixCmd, nil
+}
+
+func formatMissingCredentialsError(path string, source credentialSource) error {
+	safePath := shellquote.Sanitize(path)
+	switch source {
+	case credSourceEnvVar:
+		return fmt.Errorf("credentials file %s not found; check or unset GOOGLE_APPLICATION_CREDENTIALS", safePath)
+	case credSourceConfigPath:
+		return fmt.Errorf("credentials file %s not found; check credentials_path in config.yaml", safePath)
+	default:
+		return fmt.Errorf("credentials file %s not found; run: gcloud auth application-default login", safePath)
+	}
 }
 
 // ParseJSON parses raw ADC / Service Account JSON bytes into Credentials.

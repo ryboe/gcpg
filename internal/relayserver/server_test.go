@@ -1,12 +1,16 @@
 package relayserver
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -524,5 +528,73 @@ func TestDialControlRestrictsResolvedIPsToAllowedTargets(t *testing.T) {
 	// Wrong port for an allowlisted IP is also blocked when that port has an IP allowlist.
 	if err := ctrl("tcp4", "10.0.1.3:3307", nil); !errors.Is(err, ErrBlockedIP) {
 		t.Fatalf("expected cross-port IP resolution to fail with ErrBlockedIP, got %v", err)
+	}
+}
+
+func TestStructuredSlogLoggingOnDialAndAllowlistErrors(t *testing.T) {
+	t.Parallel()
+
+	var logBuf bytes.Buffer
+	var dialErr error = errors.New("dial tcp 10.0.1.3:5433: i/o timeout")
+
+	srv, err := New(Config{
+		AllowedTargetsRaw: "10.0.1.3:5433",
+		Logger:            NewCloudLoggingLogger(&logBuf),
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return nil, dialErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Disallowed target logs WARNING with status=403 and target.
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, newWSUpgradeRequest("/tunnel?host=10.0.1.99&port=5433"))
+	if rec1.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed target, got %d", rec1.Code)
+	}
+
+	// 2. Generic dial error logs ERROR with status=502, target, and underlying error,
+	//    while returning a generic message to the HTTP client.
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, newWSUpgradeRequest("/tunnel?host=10.0.1.3&port=5433"))
+	if rec2.Code != http.StatusBadGateway || strings.Contains(rec2.Body.String(), "i/o timeout") {
+		t.Fatalf("expected generic 502 client body, got code=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. SSRF ErrBlockedIP logs WARNING with status=403, target, and underlying error.
+	dialErr = fmt.Errorf("%w: resolved to 169.254.169.254", ErrBlockedIP)
+	rec3 := httptest.NewRecorder()
+	srv.ServeHTTP(rec3, newWSUpgradeRequest("/tunnel?host=10.0.1.3&port=5433"))
+	if rec3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for SSRF blocked IP, got %d", rec3.Code)
+	}
+
+	type logEntry struct {
+		Severity string `json:"severity"`
+		Message  string `json:"message"`
+		Target   string `json:"target"`
+		Status   int    `json:"status"`
+		Error    string `json:"error"`
+	}
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 structured JSON log lines, got %d:\n%s", len(lines), logBuf.String())
+	}
+	var entries [3]logEntry
+	for i, line := range lines {
+		if err := json.Unmarshal([]byte(line), &entries[i]); err != nil {
+			t.Fatalf("line %d is not valid JSON (%q): %v", i, line, err)
+		}
+	}
+	if entries[0].Severity != "WARNING" || entries[0].Target != "10.0.1.99:5433" || entries[0].Status != http.StatusForbidden {
+		t.Fatalf("unexpected allowlist log entry: %+v", entries[0])
+	}
+	if entries[1].Severity != "ERROR" || entries[1].Target != "10.0.1.3:5433" || entries[1].Status != http.StatusBadGateway || !strings.Contains(entries[1].Error, "i/o timeout") {
+		t.Fatalf("unexpected 502 log entry: %+v", entries[1])
+	}
+	if entries[2].Severity != "WARNING" || entries[2].Target != "10.0.1.3:5433" || entries[2].Status != http.StatusForbidden || !strings.Contains(entries[2].Error, "169.254.169.254") {
+		t.Fatalf("unexpected SSRF log entry: %+v", entries[2])
 	}
 }

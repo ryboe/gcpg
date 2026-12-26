@@ -57,17 +57,32 @@ type EndpointSet struct {
 	InstanceNames  []string
 }
 
+// DiscoverOptions customizes database target discovery.
+type DiscoverOptions struct {
+	// PreferredVPC selects a specific consumer VPC when a PSC database has
+	// ACCEPTED forwarding rules in multiple VPCs and no unique relay exists yet.
+	PreferredVPC string
+}
+
 // DiscoverTarget resolves connectivity mode (PSA/PSC), VPC, endpoint IPs,
 // PSC DNS names, health state, and IAM flag status for target.
 func DiscoverTarget(ctx context.Context, client *gcp.Client, target uri.Target) (DiscoveredTarget, error) {
-	projNum := resolveProjectNumberBestEffort(ctx, client, target.Project)
-	if target.Type == uri.TypeCloudSQL {
-		return discoverCloudSQLTarget(ctx, client, target, projNum)
-	}
-	return discoverAlloyDBTarget(ctx, client, target, projNum)
+	return DiscoverTargetWithOptions(ctx, client, target, DiscoverOptions{})
 }
 
-func resolveProjectNumberBestEffort(ctx context.Context, client *gcp.Client, projectID string) string {
+// DiscoverTargetWithOptions resolves database target metadata with optional
+// consumer VPC disambiguation for multi-VPC PSC deployments.
+func DiscoverTargetWithOptions(ctx context.Context, client *gcp.Client, target uri.Target, opts DiscoverOptions) (DiscoveredTarget, error) {
+	projNum := ResolveProjectNumberBestEffort(ctx, client, target.Project)
+	if target.Type == uri.TypeCloudSQL {
+		return discoverCloudSQLTarget(ctx, client, target, projNum, opts.PreferredVPC)
+	}
+	return discoverAlloyDBTarget(ctx, client, target, projNum, opts.PreferredVPC)
+}
+
+// ResolveProjectNumberBestEffort fetches the numeric project ID for projectID,
+// returning "" if the caller lacks resourcemanager.projects.get or the API fails.
+func ResolveProjectNumberBestEffort(ctx context.Context, client *gcp.Client, projectID string) string {
 	proj, err := client.GetProject(ctx, projectID)
 	if err != nil {
 		return ""
@@ -75,7 +90,7 @@ func resolveProjectNumberBestEffort(ctx context.Context, client *gcp.Client, pro
 	return proj.Number()
 }
 
-func discoverCloudSQLTarget(ctx context.Context, client *gcp.Client, target uri.Target, projNum string) (DiscoveredTarget, error) {
+func discoverCloudSQLTarget(ctx context.Context, client *gcp.Client, target uri.Target, projNum, preferredVPC string) (DiscoveredTarget, error) {
 	inst, err := client.GetCloudSQLInstance(ctx, target.Project, target.Instance)
 	if err != nil {
 		return DiscoveredTarget{}, err
@@ -110,21 +125,23 @@ func discoverCloudSQLTarget(ctx context.Context, client *gcp.Client, target uri.
 		// If PSA targets another project (e.g. Shared VPC) while PSC is also enabled,
 		// fall back to discovering a local-project consumer PSC forwarding rule.
 		if inst.PSCServiceAttachmentLink != "" {
-			if pscOut, pscErr := populatePSCTarget(ctx, client, out, inst.PSCServiceAttachmentLink, collectCloudSQLPSCDNS(inst)); pscErr == nil {
+			pscOut, pscErr := populatePSCTarget(ctx, client, out, inst.PSCServiceAttachmentLink, collectCloudSQLPSCDNS(inst), preferredVPC)
+			if pscErr == nil {
 				return pscOut, nil
 			}
+			return DiscoveredTarget{}, fmt.Errorf("%v; PSC fallback also failed: %w", err, pscErr)
 		}
 		return DiscoveredTarget{}, err
 	}
 
 	if inst.PSCServiceAttachmentLink != "" {
 		dnsNames := collectCloudSQLPSCDNS(inst)
-		return populatePSCTarget(ctx, client, out, inst.PSCServiceAttachmentLink, dnsNames)
+		return populatePSCTarget(ctx, client, out, inst.PSCServiceAttachmentLink, dnsNames, preferredVPC)
 	}
 	return DiscoveredTarget{}, fmt.Errorf("target Cloud SQL instance %q has neither private IP (PSA) nor Private Service Connect configured (public IP is unsupported)", target.Instance)
 }
 
-func discoverAlloyDBTarget(ctx context.Context, client *gcp.Client, target uri.Target, projNum string) (DiscoveredTarget, error) {
+func discoverAlloyDBTarget(ctx context.Context, client *gcp.Client, target uri.Target, projNum, preferredVPC string) (DiscoveredTarget, error) {
 	cluster, err := client.GetAlloyDBCluster(ctx, target.Project, target.Region, target.Cluster)
 	if err != nil {
 		return DiscoveredTarget{}, err
@@ -144,26 +161,35 @@ func discoverAlloyDBTarget(ctx context.Context, client *gcp.Client, target uri.T
 
 	if privNet := alloyDBClusterNetwork(cluster); privNet != "" {
 		vpc, err := ParseVPCFromSelfLink(privNet, target.Project, projNum)
-		if err != nil {
-			return DiscoveredTarget{}, err
+		if err == nil {
+			out.Connectivity = ModePSA
+			out.VPC = vpc
+			if inst.IPAddress != "" {
+				out.PrivateIPs = []string{canonicalIP(inst.IPAddress)}
+			}
+			out.UsesInternalIPv6 = anyIPv6(out.PrivateIPs)
+			return out, nil
 		}
-		out.Connectivity = ModePSA
-		out.VPC = vpc
-		if inst.IPAddress != "" {
-			out.PrivateIPs = []string{canonicalIP(inst.IPAddress)}
+		// If PSA targets another project (e.g. Shared VPC) while PSC is also enabled,
+		// fall back to discovering a local-project consumer PSC forwarding rule.
+		if inst.PSCInstanceConfig.ServiceAttachmentLink != "" {
+			pscOut, pscErr := populatePSCTarget(ctx, client, out, inst.PSCInstanceConfig.ServiceAttachmentLink, collectAlloyDBPSCDNS(inst), preferredVPC)
+			if pscErr == nil {
+				return pscOut, nil
+			}
+			return DiscoveredTarget{}, fmt.Errorf("%v; PSC fallback also failed: %w", err, pscErr)
 		}
-		out.UsesInternalIPv6 = anyIPv6(out.PrivateIPs)
-		return out, nil
+		return DiscoveredTarget{}, err
 	}
 
 	if inst.PSCInstanceConfig.ServiceAttachmentLink != "" {
 		dnsNames := collectAlloyDBPSCDNS(inst)
-		return populatePSCTarget(ctx, client, out, inst.PSCInstanceConfig.ServiceAttachmentLink, dnsNames)
+		return populatePSCTarget(ctx, client, out, inst.PSCInstanceConfig.ServiceAttachmentLink, dnsNames, preferredVPC)
 	}
 	return DiscoveredTarget{}, fmt.Errorf("AlloyDB instance %q has neither private VPC network (PSA) nor Private Service Connect configured", target.String())
 }
 
-func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTarget, serviceAttachmentLink string, dnsNames []string) (DiscoveredTarget, error) {
+func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTarget, serviceAttachmentLink string, dnsNames []string, preferredVPC string) (DiscoveredTarget, error) {
 	rules, err := client.ListForwardingRules(ctx, out.Target.Project, out.Target.Region)
 	if err != nil {
 		return DiscoveredTarget{}, fmt.Errorf("%w in %s/%s: %w", ErrPSCForwardingRuleDiscovery, out.Target.Project, out.Target.Region, err)
@@ -194,7 +220,7 @@ func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTa
 			out.Target.Project, out.Target.Region, wantTarget)
 	}
 
-	chosenVPC, err := choosePSCConsumerVPC(ctx, client, out.Target.Project, out.Target.Region, byVPC)
+	chosenVPC, err := choosePSCConsumerVPC(ctx, client, out.Target.Project, out.Target.Region, byVPC, preferredVPC)
 	if err != nil {
 		return DiscoveredTarget{}, err
 	}
@@ -218,13 +244,18 @@ func populatePSCTarget(ctx context.Context, client *gcp.Client, out DiscoveredTa
 	return out, nil
 }
 
-func choosePSCConsumerVPC(ctx context.Context, client *gcp.Client, project, region string, byVPC map[string][]gcp.ForwardingRule) (string, error) {
-	if len(byVPC) == 1 {
-		for vpc := range byVPC {
-			return vpc, nil
-		}
-	}
+func choosePSCConsumerVPC(ctx context.Context, client *gcp.Client, project, region string, byVPC map[string][]gcp.ForwardingRule, preferredVPC string) (string, error) {
 	vpcs := slices.Sorted(maps.Keys(byVPC))
+	if preferredVPC != "" {
+		if _, ok := byVPC[preferredVPC]; ok {
+			return preferredVPC, nil
+		}
+		return "", fmt.Errorf("consumer VPC %q has no ACCEPTED PSC forwarding rule for this database in %s/%s (found: %s)",
+			shellquote.Sanitize(preferredVPC), project, region, strings.Join(vpcs, ", "))
+	}
+	if len(byVPC) == 1 {
+		return vpcs[0], nil
+	}
 
 	// Prefer the unique VPC that already has a gcpg relay deployed.
 	var withRelay []string
@@ -237,7 +268,11 @@ func choosePSCConsumerVPC(ctx context.Context, client *gcp.Client, project, regi
 	if len(withRelay) == 1 {
 		return withRelay[0], nil
 	}
-	return "", fmt.Errorf("multiple consumer VPCs have PSC forwarding rules for this database (%s); deploy a relay in one VPC first",
+	if len(withRelay) > 1 {
+		return "", fmt.Errorf("multiple consumer VPCs have both PSC forwarding rules and gcpg relays (%s); pass --vpc=<vpc> on `gcpg relay create` or destroy extra relays",
+			strings.Join(withRelay, ", "))
+	}
+	return "", fmt.Errorf("multiple consumer VPCs have PSC forwarding rules for this database (%s); run `gcpg relay create <target> --vpc=<vpc>` to deploy a relay in one VPC first",
 		strings.Join(vpcs, ", "))
 }
 

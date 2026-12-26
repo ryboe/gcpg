@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -23,9 +24,9 @@ import (
 )
 
 type connectCmd struct {
-	Target    string `arg:"" help:"Database friendly name or connection URI."`
-	DBName    string `name:"db-name" help:"Override PostgreSQL database name."`
-	PGOptions string `name:"pg-options" help:"Override space-separated PostgreSQL GUC key=value options (e.g. 'default_transaction_read_only=on')."`
+	Target    string  `arg:"" help:"Database friendly name or connection URI."`
+	DBName    string  `name:"db-name" help:"Override PostgreSQL database name."`
+	PGOptions *string `name:"pg-options" help:"Override space-separated PostgreSQL GUC key=value options (empty string clears configured pg_options)."`
 
 	explicitClientArgs []string
 }
@@ -51,7 +52,7 @@ func (c *connectCmd) Run(rc *runContext) error {
 	baseEnv := os.Environ()
 	warnStrippedPGOptions(rc.app, baseEnv, targetCLIArg(rt))
 
-	session, err := openTunnelSession(rc, rt, 0, startupOpts)
+	session, err := openTunnelSession(rc, rt, 0, nil, startupOpts)
 	if err != nil {
 		return err
 	}
@@ -69,10 +70,10 @@ func (c *connectCmd) Run(rc *runContext) error {
 }
 
 type proxyCmd struct {
-	Target    string `arg:"" help:"Database friendly name or connection URI."`
-	DBName    string `name:"db-name" help:"Override PostgreSQL database name."`
-	PGOptions string `name:"pg-options" help:"Override space-separated PostgreSQL GUC key=value options (e.g. 'default_transaction_read_only=on')."`
-	Port      *int   `name:"port" help:"Local 127.0.0.1 TCP port to bind (default: deterministic per-target port in 20000-31999; 0 for ephemeral)."`
+	Target    string  `arg:"" help:"Database friendly name or connection URI."`
+	DBName    string  `name:"db-name" help:"Override PostgreSQL database name."`
+	PGOptions *string `name:"pg-options" help:"Override space-separated PostgreSQL GUC key=value options (empty string clears configured pg_options)."`
+	Port      *int    `name:"port" help:"Local 127.0.0.1 TCP port to bind (default: deterministic per-target port in 20000-31999; 0 for ephemeral)."`
 }
 
 func (c *proxyCmd) Run(rc *runContext) error {
@@ -90,10 +91,15 @@ func (c *proxyCmd) Run(rc *runContext) error {
 	if err != nil {
 		return err
 	}
-	listenPort := resolveProxyPort(c.Port, rt, canonPGOpts)
-
-	session, err := openTunnelSession(rc, rt, listenPort, startupOpts)
+	listenPort := resolveProxyPort(c.Port, rt, dbName, canonPGOpts)
+	ln, err := tunnel.BindLoopback(listenPort)
 	if err != nil {
+		return err
+	}
+
+	session, err := openTunnelSession(rc, rt, listenPort, ln, startupOpts)
+	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	defer session.Close()
@@ -116,11 +122,11 @@ func (c *proxyCmd) Run(rc *runContext) error {
 	return nil
 }
 
-func resolveProxyPort(explicitPort *int, rt config.ResolvedTarget, canonPGOpts string) int {
+func resolveProxyPort(explicitPort *int, rt config.ResolvedTarget, dbName, canonPGOpts string) int {
 	if explicitPort != nil {
 		return *explicitPort
 	}
-	return tunnel.DefaultProxyPort(rt.URI.String(), rt.CredentialsPath, canonPGOpts)
+	return tunnel.DefaultProxyPort(rt.URI.String(), dbName, rt.CredentialsPath, canonPGOpts)
 }
 
 func formatProxyTarget(rt config.ResolvedTarget) string {
@@ -156,9 +162,9 @@ func effectiveDBName(defaultName, override string) string {
 	return defaultName
 }
 
-func effectivePGOptions(defaultOpts, override string) string {
-	if override != "" {
-		return override
+func effectivePGOptions(defaultOpts string, override *string) string {
+	if override != nil {
+		return *override
 	}
 	return defaultOpts
 }
@@ -185,7 +191,7 @@ func lookupEnvSlice(env []string, wantKey string) (string, bool) {
 	return "", false
 }
 
-func openTunnelSession(rc *runContext, rt config.ResolvedTarget, listenPort int, startupOpts []pgoptions.Pair) (*tunnelSession, error) {
+func openTunnelSession(rc *runContext, rt config.ResolvedTarget, listenPort int, listener *net.TCPListener, startupOpts []pgoptions.Pair) (*tunnelSession, error) {
 	creds, err := rc.loadCredentials(rt.CredentialsPath)
 	if err != nil {
 		return nil, err
@@ -233,6 +239,7 @@ func openTunnelSession(rc *runContext, rt config.ResolvedTarget, listenPort int,
 
 	proxy, err := tunnel.ListenLocal(connDialer.Dial, tunnel.LocalProxyOptions{
 		Port:           listenPort,
+		Listener:       listener,
 		ExpectedUser:   pRes.info.PGUser,
 		StartupOptions: startupOpts,
 		OnError: func(e error) {

@@ -17,6 +17,8 @@ FROM scratch
 
 COPY --from=builder /out/gcpg-relay /gcpg-relay
 
+ENV GOMEMLIMIT=200MiB
+
 USER 65532:65532
 EXPOSE 8080
 

@@ -69,10 +69,10 @@ func parseCloudSQL(raw string) (Target, error) {
 		return Target{}, fmt.Errorf("invalid Cloud SQL URI %q: expected <project>:<region>:<instance>", raw)
 	}
 	project, region, instance := parts[0], parts[1], parts[2]
-	if err := validateProjectID(project); err != nil {
+	if err := ValidateProjectID(project); err != nil {
 		return Target{}, fmt.Errorf("invalid Cloud SQL URI %q: %w", raw, err)
 	}
-	if err := validateResourceSegment("region", region); err != nil {
+	if err := ValidateResourceSegment("region", region); err != nil {
 		return Target{}, fmt.Errorf("invalid Cloud SQL URI %q: %w", raw, err)
 	}
 	if err := validateCloudSQLInstanceID(instance); err != nil {
@@ -95,16 +95,16 @@ func parseAlloyDB(raw string) (Target, error) {
 		return Target{}, fmt.Errorf("invalid AlloyDB URI %q: expected projects/<project>/locations/<region>/clusters/<cluster>/instances/<instance>", raw)
 	}
 	project, region, cluster, instance := parts[1], parts[3], parts[5], parts[7]
-	if err := validateProjectID(project); err != nil {
+	if err := ValidateProjectID(project); err != nil {
 		return Target{}, fmt.Errorf("invalid AlloyDB URI %q: %w", raw, err)
 	}
-	if err := validateResourceSegment("region", region); err != nil {
+	if err := ValidateResourceSegment("region", region); err != nil {
 		return Target{}, fmt.Errorf("invalid AlloyDB URI %q: %w", raw, err)
 	}
-	if err := validateResourceSegment("cluster", cluster); err != nil {
+	if err := ValidateResourceSegment("cluster", cluster); err != nil {
 		return Target{}, fmt.Errorf("invalid AlloyDB URI %q: %w", raw, err)
 	}
-	if err := validateResourceSegment("instance", instance); err != nil {
+	if err := ValidateResourceSegment("instance", instance); err != nil {
 		return Target{}, fmt.Errorf("invalid AlloyDB URI %q: %w", raw, err)
 	}
 	return Target{
@@ -136,7 +136,8 @@ func isReservedYAMLLiteral(s string) bool {
 	}
 }
 
-func validateProjectID(project string) error {
+// ValidateProjectID validates a standard lowercase GCP project ID.
+func ValidateProjectID(project string) error {
 	if !isLowerRFC1035Slug(project) || len(project) > 30 {
 		return fmt.Errorf("invalid project ID %q: must be a standard lowercase GCP project ID without ':' or '/'", project)
 	}
@@ -155,7 +156,9 @@ func validateCloudSQLInstanceID(value string) error {
 	return nil
 }
 
-func validateResourceSegment(kind, value string) error {
+// ValidateResourceSegment validates a lowercase RFC 1035 GCP resource name
+// segment (such as a region, VPC network, cluster, or AlloyDB instance ID).
+func ValidateResourceSegment(kind, value string) error {
 	if !isLowerRFC1035Slug(value) {
 		return fmt.Errorf("invalid %s %q: must match lowercase RFC 1035 identifier", kind, value)
 	}

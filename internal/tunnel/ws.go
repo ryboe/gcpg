@@ -265,6 +265,7 @@ type keepaliveConn struct {
 	lastActivity atomic.Int64 // monotonic nanoseconds elapsed since startedAt
 	inRead       atomic.Int32
 	inWrite      atomic.Int32
+	pingErr      atomic.Pointer[error]
 }
 
 func newKeepaliveConn(conn net.Conn, ws *websocket.Conn, connCtx context.Context, cancel context.CancelFunc, interval, pongTimeout time.Duration) *keepaliveConn {
@@ -286,6 +287,11 @@ func (k *keepaliveConn) Read(p []byte) (int, error) {
 	if n > 0 {
 		k.markActivity()
 	}
+	if err != nil {
+		if pErr := k.pingErr.Load(); pErr != nil {
+			return n, *pErr
+		}
+	}
 	return n, err
 }
 
@@ -295,6 +301,11 @@ func (k *keepaliveConn) Write(p []byte) (int, error) {
 	n, err := k.Conn.Write(p)
 	if n > 0 {
 		k.markActivity()
+	}
+	if err != nil {
+		if pErr := k.pingErr.Load(); pErr != nil {
+			return n, *pErr
+		}
 	}
 	return n, err
 }
@@ -341,7 +352,11 @@ func (k *keepaliveConn) pingLoop(connCtx context.Context, interval, pongTimeout 
 				timer.Reset(interval)
 				continue
 			}
-			if !k.sendPing(connCtx, pongTimeout) {
+			if err := k.sendPing(connCtx, pongTimeout); err != nil {
+				if connCtx.Err() == nil {
+					wrapped := formatKeepalivePingError(err)
+					k.pingErr.Store(&wrapped)
+				}
 				k.forceClose()
 				return
 			}
@@ -351,10 +366,17 @@ func (k *keepaliveConn) pingLoop(connCtx context.Context, interval, pongTimeout 
 	}
 }
 
-func (k *keepaliveConn) sendPing(connCtx context.Context, pongTimeout time.Duration) bool {
+func (k *keepaliveConn) sendPing(connCtx context.Context, pongTimeout time.Duration) error {
 	pingCtx, cancelPing := context.WithTimeout(connCtx, pongTimeout)
 	defer cancelPing()
-	return k.ws.Ping(pingCtx) == nil
+	return k.ws.Ping(pingCtx)
+}
+
+func formatKeepalivePingError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("WebSocket keepalive ping timed out")
+	}
+	return fmt.Errorf("WebSocket keepalive ping failed: %w", err)
 }
 
 func (k *keepaliveConn) forceClose() {

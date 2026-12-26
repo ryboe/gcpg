@@ -23,6 +23,7 @@ type relayCmd struct {
 
 type relayCreateCmd struct {
 	Target string `arg:"" help:"Database friendly name or connection URI."`
+	VPC    string `name:"vpc" help:"Explicit consumer VPC name when a PSC database has forwarding rules in multiple VPCs."`
 	Subnet string `name:"subnet" help:"Explicit VPC subnetwork name for Direct VPC Egress."`
 	Image  string `name:"image" help:"Digest-pinned container image override (<repo>@sha256:<64-hex>)."`
 }
@@ -33,8 +34,13 @@ func (c *relayCreateCmd) Run(rc *runContext) error {
 			return err
 		}
 	}
+	if c.VPC != "" {
+		if err := uri.ValidateResourceSegment("vpc", c.VPC); err != nil {
+			return err
+		}
+	}
 
-	tc, err := rc.loadDiscoveredTarget(c.Target, true)
+	tc, err := rc.loadDiscoveredTargetWithOptions(c.Target, true, relay.DiscoverOptions{PreferredVPC: c.VPC})
 	if err != nil {
 		return err
 	}
@@ -52,6 +58,9 @@ func (c *relayCreateCmd) Run(rc *runContext) error {
 
 	if res.ImageNotice != "" {
 		_, _ = fmt.Fprintln(rc.app.Stderr, shellquote.Sanitize(res.ImageNotice))
+	}
+	for _, warn := range res.Warnings {
+		_, _ = fmt.Fprintln(rc.app.Stderr, rc.app.formatWarning(rc.app.Stderr, "Warning: "+shellquote.Sanitize(warn)))
 	}
 	action := "Verified (no drift)"
 	if res.CreatedService {
@@ -244,8 +253,30 @@ func relayListHeaders() []string {
 }
 
 type relayStatusCmd struct {
-	Target string `arg:"" help:"Database friendly name or connection URI."`
-	JSON   bool   `name:"json" help:"Output structured JSON object."`
+	Target  string `arg:"" optional:"" help:"Database friendly name or connection URI."`
+	Project string `name:"project" help:"GCP project ID (for inspecting an orphaned relay without a database target; requires --region and --vpc)."`
+	Region  string `name:"region" help:"GCP region (requires --project and --vpc)."`
+	VPC     string `name:"vpc" help:"VPC network name (requires --project and --region)."`
+	JSON    bool   `name:"json" help:"Output structured JSON object."`
+}
+
+func resolveRelayTargetContext(rc *runContext, target, project, region, vpc string, warnPerms bool) (tc targetContext, hasDBTarget bool, err error) {
+	hasExplicit := project != "" || region != "" || vpc != ""
+	if target != "" && hasExplicit {
+		return targetContext{}, false, fmt.Errorf("cannot combine <target> with --project/--region/--vpc")
+	}
+	if target == "" && !hasExplicit {
+		return targetContext{}, false, fmt.Errorf("specify <target> or all of --project, --region, and --vpc")
+	}
+	if hasExplicit {
+		if project == "" || region == "" || vpc == "" {
+			return targetContext{}, false, fmt.Errorf("--project, --region, and --vpc must all be specified together when <target> is omitted")
+		}
+		tc, err = rc.loadRelayByVPC(project, region, vpc, warnPerms)
+		return tc, false, err
+	}
+	tc, err = rc.loadDiscoveredTarget(target, warnPerms)
+	return tc, true, err
 }
 
 type relayFirewallStatusJSON struct {
@@ -261,7 +292,9 @@ type relayStatusJSON struct {
 	Service           string                    `json:"service"`
 	URI               string                    `json:"uri"`
 	Image             string                    `json:"image"`
+	ImagePinned       bool                      `json:"image_pinned"`
 	ImageUpToDate     bool                      `json:"image_up_to_date"`
+	ImageCustomMirror bool                      `json:"image_custom_mirror"`
 	Status            string                    `json:"status"`
 	Subnet            string                    `json:"subnet"`
 	ServiceAccount    string                    `json:"service_account"`
@@ -275,7 +308,7 @@ type relayStatusJSON struct {
 }
 
 func (c *relayStatusCmd) Run(rc *runContext) error {
-	tc, err := rc.loadDiscoveredTarget(c.Target, !c.JSON)
+	tc, hasDBTarget, err := resolveRelayTargetContext(rc, c.Target, c.Project, c.Region, c.VPC, !c.JSON)
 	if err != nil {
 		return err
 	}
@@ -285,8 +318,11 @@ func (c *relayStatusCmd) Run(rc *runContext) error {
 	svc, err := tc.Client.GetCloudRunService(rc.ctx, dt.Target.Project, dt.Target.Region, serviceID)
 	if err != nil {
 		if gcp.IsNotFound(err) {
-			return fmt.Errorf("relay %s not found in %s/%s; run:\n  %s",
-				serviceID, dt.Target.Project, dt.Target.Region, gcp.RelayCreateCommand(targetCLIArg(tc.Resolved)))
+			if hasDBTarget {
+				return fmt.Errorf("relay %s not found in %s/%s; run:\n  %s",
+					serviceID, dt.Target.Project, dt.Target.Region, gcp.RelayCreateCommand(targetCLIArg(tc.Resolved)))
+			}
+			return fmt.Errorf("relay %s not found in %s/%s", serviceID, dt.Target.Project, dt.Target.Region)
 		}
 		return err
 	}
@@ -294,7 +330,12 @@ func (c *relayStatusCmd) Run(rc *runContext) error {
 	item := toRelayListItem(dt.Target.Project, dt.Target.Region, svc)
 	digestPinned, upToDate, customMirror := relay.CompareDeployedImage(item.Image, rc.app.OfficialPinnedImage, rc.app.OfficialImageRepo)
 
-	audit := relay.AuditFirewalls(rc.ctx, tc.Client, dt)
+	var audit relay.FirewallAuditResult
+	if hasDBTarget {
+		audit = relay.AuditFirewalls(rc.ctx, tc.Client, dt)
+	} else {
+		audit = relay.AuditFirewallsForVPC(rc.ctx, tc.Client, dt.Target.Project, dt.ProjectNumber, dt.Target.Region, dt.VPC, nil)
+	}
 	if audit.EffectiveErr != nil {
 		return fmt.Errorf("check effective VPC firewalls on %s: %w", dt.VPC, audit.EffectiveErr)
 	}
@@ -307,7 +348,9 @@ func (c *relayStatusCmd) Run(rc *runContext) error {
 		Service:           serviceID,
 		URI:               svc.URI,
 		Image:             item.Image,
+		ImagePinned:       digestPinned,
 		ImageUpToDate:     upToDate,
+		ImageCustomMirror: customMirror,
 		Status:            item.Status,
 		Subnet:            item.Subnet,
 		ServiceAccount:    item.ServiceAccount,
@@ -383,10 +426,12 @@ func formatRelayImageNote(app *App, w io.Writer, digestPinned, customMirror, upT
 		return app.formatOK(w, "custom mirror (matches pinned digest)")
 	case customMirror:
 		return "custom mirror repository"
-	case !upToDate:
-		return app.formatCaution(w, "outdated official image (run `gcpg relay create` to update)")
-	default:
+	case upToDate:
 		return app.formatOK(w, "up-to-date")
+	case relay.IsOfficialImageDevPlaceholder(app.OfficialPinnedImage):
+		return app.formatDim(w, "pinned official image (dev build; latest digest unknown)")
+	default:
+		return app.formatCaution(w, "outdated official image (run `gcpg relay create` to update)")
 	}
 }
 
@@ -417,12 +462,15 @@ func formatFirewallStatusPadded(app *App, w io.Writer, status string) string {
 }
 
 type relayDestroyCmd struct {
-	Target string `arg:"" help:"Database friendly name or connection URI."`
-	Force  bool   `name:"force" help:"Skip interactive confirmation."`
+	Target  string `arg:"" optional:"" help:"Database friendly name or connection URI."`
+	Project string `name:"project" help:"GCP project ID (for destroying an orphaned relay after its database was deleted; requires --region and --vpc)."`
+	Region  string `name:"region" help:"GCP region (requires --project and --vpc)."`
+	VPC     string `name:"vpc" help:"VPC network name (requires --project and --region)."`
+	Force   bool   `name:"force" help:"Skip interactive confirmation."`
 }
 
 func (c *relayDestroyCmd) Run(rc *runContext) error {
-	tc, err := rc.loadDiscoveredTarget(c.Target, true)
+	tc, _, err := resolveRelayTargetContext(rc, c.Target, c.Project, c.Region, c.VPC, true)
 	if err != nil {
 		return err
 	}
@@ -686,37 +734,42 @@ func nonInteractiveDestroyError(serviceID string, shared bool) error {
 func collectSharedRelayWarnings(rc *runContext, tc targetContext, svc gcp.CloudRunService) []string {
 	var warnings []string
 	dt := tc.Discovered
-	targetCanon := dt.Target.String()
+	targetCanon := ""
+	if dt.Target.Instance != "" {
+		targetCanon = dt.Target.String()
+	}
 
 	// 1. Inspect other configured instances in local config.yaml in (project, region).
-	for _, inst := range tc.Loaded.Config.Instances {
-		parsed, err := uri.Parse(inst.ConnectionURI)
-		if err != nil {
-			continue
-		}
-		if tc.Resolved.Name != "" && inst.Name == tc.Resolved.Name {
-			continue
-		}
-		if parsed.String() == targetCanon {
-			warnings = append(warnings, fmt.Sprintf("local config %q (%s) shares VPC %q in %s", inst.Name, parsed.String(), dt.VPC, dt.Target.Region))
-			continue
-		}
-		if parsed.Project != dt.Target.Project || parsed.Region != dt.Target.Region {
-			continue
-		}
-		peerCreds, err := rc.loadCredentials(inst.CredentialsPath)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("local config %q (%s): unable to load credentials to verify dependency (%v)", inst.Name, parsed.String(), err))
-			continue
-		}
-		peerClient := rc.newGCPClient(peerCreds)
-		peerDT, err := relay.DiscoverTarget(rc.ctx, peerClient, parsed)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("local config %q (%s): unable to query API to verify dependency (%v)", inst.Name, parsed.String(), err))
-			continue
-		}
-		if peerDT.VPC == dt.VPC {
-			warnings = append(warnings, fmt.Sprintf("local config %q (%s) shares VPC %q in %s", inst.Name, parsed.String(), dt.VPC, dt.Target.Region))
+	if tc.Loaded != nil {
+		for _, inst := range tc.Loaded.Config.Instances {
+			parsed, err := uri.Parse(inst.ConnectionURI)
+			if err != nil {
+				continue
+			}
+			if tc.Resolved.Name != "" && inst.Name == tc.Resolved.Name {
+				continue
+			}
+			if targetCanon != "" && parsed.String() == targetCanon {
+				warnings = append(warnings, fmt.Sprintf("local config %q (%s) shares VPC %q in %s", inst.Name, parsed.String(), dt.VPC, dt.Target.Region))
+				continue
+			}
+			if parsed.Project != dt.Target.Project || parsed.Region != dt.Target.Region {
+				continue
+			}
+			peerCreds, err := rc.loadCredentials(inst.CredentialsPath)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("local config %q (%s): unable to load credentials to verify dependency (%v)", inst.Name, parsed.String(), err))
+				continue
+			}
+			peerClient := rc.newGCPClient(peerCreds)
+			peerDT, err := relay.DiscoverTarget(rc.ctx, peerClient, parsed)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("local config %q (%s): unable to query API to verify dependency (%v)", inst.Name, parsed.String(), err))
+				continue
+			}
+			if peerDT.VPC == dt.VPC {
+				warnings = append(warnings, fmt.Sprintf("local config %q (%s) shares VPC %q in %s", inst.Name, parsed.String(), dt.VPC, dt.Target.Region))
+			}
 		}
 	}
 

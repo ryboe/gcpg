@@ -10,6 +10,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ryboe/gcpg/internal/pgoptions"
@@ -30,6 +31,7 @@ type UpstreamDialFunc func(ctx context.Context) (net.Conn, error)
 // LocalProxyOptions configures the shared 127.0.0.1 TCP listener.
 type LocalProxyOptions struct {
 	Port                int              // 0 for ephemeral (gcpg connect); deterministic per-target default for gcpg proxy.
+	Listener            *net.TCPListener // Optional pre-bound 127.0.0.1 listener (takes ownership on success; overrides Port).
 	ExpectedUser        string           // Optional IAM PGUSER enforced locally on StartupMessage before dialing upstream.
 	StartupOptions      []pgoptions.Pair // Optional GUC key=value pairs injected into StartupMessage before dialing upstream.
 	GreetingTimeout     time.Duration
@@ -58,21 +60,50 @@ type LocalProxy struct {
 	closeCancel  context.CancelFunc
 }
 
-// ListenLocal binds strictly to 127.0.0.1:<port> (never 0.0.0.0 or ::).
+// BindLoopback validates port and binds strictly to 127.0.0.1:<port>
+// (never 0.0.0.0 or ::). Callers may pass the returned listener via
+// LocalProxyOptions.Listener to fail fast on invalid or busy ports before
+// performing slower network setup.
+func BindLoopback(port int) (*net.TCPListener, error) {
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid local port %d", port)
+	}
+	addr := &net.TCPAddr{
+		IP:   net.IPv4(127, 0, 0, 1),
+		Port: port,
+	}
+	ln, err := net.ListenTCP("tcp4", addr)
+	if err != nil {
+		return nil, wrapListenError(port, err)
+	}
+	return ln, nil
+}
+
+func validateLoopbackListener(ln *net.TCPListener) error {
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || !addr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		return fmt.Errorf("local proxy listener must bind to 127.0.0.1, got %v", ln.Addr())
+	}
+	return nil
+}
+
+// ListenLocal binds strictly to 127.0.0.1:<port> (never 0.0.0.0 or ::), or
+// adopts a pre-bound 127.0.0.1 listener supplied via opts.Listener.
 func ListenLocal(dialUpstream UpstreamDialFunc, opts LocalProxyOptions) (*LocalProxy, error) {
 	if dialUpstream == nil {
 		return nil, errors.New("local proxy requires non-nil upstream dial function")
 	}
-	if opts.Port < 0 || opts.Port > 65535 {
-		return nil, fmt.Errorf("invalid local port %d", opts.Port)
-	}
-	addr := &net.TCPAddr{
-		IP:   net.IPv4(127, 0, 0, 1),
-		Port: opts.Port,
-	}
-	ln, err := net.ListenTCP("tcp4", addr)
-	if err != nil {
-		return nil, wrapListenError(opts.Port, err)
+	ln := opts.Listener
+	if ln != nil {
+		if err := validateLoopbackListener(ln); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		ln, err = BindLoopback(opts.Port)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	greetingTimeout := opts.GreetingTimeout
@@ -275,7 +306,7 @@ func (p *LocalProxy) handleConn(ctx context.Context, local *net.TCPConn) {
 		p.untrackConn(remote)
 	}()
 
-	bridgeLocalAndRemote(local, greeting, remote)
+	p.bridgeLocalAndRemote(ctx, local, greeting, remote)
 }
 
 func (p *LocalProxy) dialWithShutdownContext(ctx context.Context) (net.Conn, error) {
@@ -290,12 +321,51 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-func bridgeLocalAndRemote(local *net.TCPConn, greeting []byte, remote net.Conn) {
+type trackedReadErr struct {
+	r   io.Reader
+	err error
+}
+
+func (t *trackedReadErr) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
+type trackedWriteErr struct {
+	w   io.Writer
+	err error
+}
+
+func (t *trackedWriteErr) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if err != nil && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
+func (p *LocalProxy) bridgeLocalAndRemote(ctx context.Context, local *net.TCPConn, greeting []byte, remote net.Conn) {
 	var wg sync.WaitGroup
+	var localDone atomic.Bool
+	var reported atomic.Bool
+
+	reportDrop := func(err error) {
+		if err == nil || p.isClosed() || ctx.Err() != nil || localDone.Load() || errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if reported.CompareAndSwap(false, true) {
+			p.reportError(fmt.Errorf("tunnel disconnected: %w", err))
+		}
+	}
 
 	// remote -> local: when the database/tunnel ends or errors, close both immediately.
 	wg.Go(func() {
-		_, _ = io.Copy(local, remote)
+		src := &trackedReadErr{r: remote}
+		_, _ = io.Copy(local, src)
+		reportDrop(src.err)
 		_ = local.Close()
 		_ = remote.Close()
 	})
@@ -305,12 +375,19 @@ func bridgeLocalAndRemote(local *net.TCPConn, greeting []byte, remote net.Conn) 
 	// so upstream responses / CancelRequest completion aren't truncated.
 	wg.Go(func() {
 		src := io.MultiReader(bytes.NewReader(greeting), local)
-		_, err := io.Copy(remote, src)
+		dst := &trackedWriteErr{w: remote}
+		_, err := io.Copy(dst, src)
 		if err != nil {
+			if dst.err != nil {
+				reportDrop(dst.err)
+			} else {
+				localDone.Store(true)
+			}
 			_ = local.Close()
 			_ = remote.Close()
 			return
 		}
+		localDone.Store(true)
 		if cw, ok := remote.(closeWriter); ok {
 			_ = cw.CloseWrite()
 		}
