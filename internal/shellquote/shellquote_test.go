@@ -32,6 +32,31 @@ func TestSanitizeAndQuote(t *testing.T) {
 		t.Fatalf("Sanitize did not strip C1 CSI / BiDi controls: got %q", bidiClean)
 	}
 
+	// Escape-sequence edge cases: double-ESC, 8-bit ST (U+009C), DCS/SOS/PM/APC
+	// (7-bit and 8-bit), charset designation, and Unicode line/paragraph separators.
+	edgeCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "double_esc_csi", in: "a\x1b\x1b[31mb", want: "ab"},
+		{name: "osc_8bit_st", in: "a\x1b]52;c;evil\u009cb", want: "ab"},
+		{name: "c1_osc_8bit_st", in: "a\u009d52;c;evil\u009cb", want: "ab"},
+		{name: "dcs_7bit", in: "a\x1bP1$q\x1b\\b", want: "ab"},
+		{name: "dcs_8bit", in: "a\u0090payload\u009cb", want: "ab"},
+		{name: "sos_7bit", in: "a\x1bXhidden\x1b\\b", want: "ab"},
+		{name: "pm_7bit", in: "a\x1b^private\x1b\\b", want: "ab"},
+		{name: "apc_7bit", in: "a\x1b_appcmd\x1b\\b", want: "ab"},
+		{name: "c1_apc", in: "a\u009fappcmd\u009cb", want: "ab"},
+		{name: "esc_intermediate", in: "a\x1b(Bb", want: "ab"},
+		{name: "line_para_sep", in: "a\u2028b\u2029c", want: "abc"},
+	}
+	for _, tc := range edgeCases {
+		if got := Sanitize(tc.in); got != tc.want {
+			t.Errorf("Sanitize(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
 	// Leading '=' must be quoted to avoid zsh EQUALS expansion (=ls -> /bin/ls).
 	if eq := Quote("=ls"); eq != "'=ls'" {
 		t.Fatalf("Quote(\"=ls\") = %q, want \"'=ls'\"", eq)
