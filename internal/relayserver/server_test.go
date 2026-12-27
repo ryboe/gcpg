@@ -598,3 +598,96 @@ func TestStructuredSlogLoggingOnDialAndAllowlistErrors(t *testing.T) {
 		t.Fatalf("unexpected SSRF log entry: %+v", entries[2])
 	}
 }
+
+type unwrappingResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w unwrappingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func TestRelayServerShutdownInterruptsStalledCloseHandshake(t *testing.T) {
+	t.Parallel()
+
+	srv, err := New(Config{AllowedTargetsRaw: "10.0.1.3:5433"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	registered := make(chan struct{}, 2)
+	var reqNum atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := w
+		if reqNum.Add(1) == 2 {
+			rw = unwrappingResponseWriter{ResponseWriter: w}
+		}
+		ws, rawConn, err := acceptWebSocket(rw, r)
+		if err != nil {
+			t.Errorf("acceptWebSocket: %v", err)
+			return
+		}
+		if rawConn == nil {
+			t.Error("expected acceptWebSocket to capture hijacked net.Conn")
+		}
+
+		c1, c2 := net.Pipe()
+		defer func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		}()
+
+		tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
+		defer cancelTunnel()
+
+		// Intentionally do NOT start wsConn.Read so Shutdown's ws.Close(StatusGoingAway)
+		// deterministically acquires coder/websocket's readMu and enters its 5s
+		// waitCloseHandshake() before forceCloseTunnels runs.
+		tun := &activeTunnel{ws: ws, rawConn: rawConn, upstream: c1, cancel: cancelTunnel}
+		if !srv.registerTunnel(tun) {
+			_ = ws.CloseNow()
+			return
+		}
+		defer srv.unregisterTunnel(tun)
+		registered <- struct{}{}
+
+		<-tunnelCtx.Done()
+		_ = ws.CloseNow()
+	}))
+	defer ts.Close()
+
+	wsURL := "ws" + ts.URL[len("http"):]
+	for i := range 2 {
+		c, _, err := websocket.Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial client %d: %v", i, err)
+		}
+		defer c.CloseNow() //nolint:errcheck // test cleanup
+		<-registered
+	}
+
+	start := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	err = srv.Shutdown(shutCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Shutdown hung %v waiting on stalled close handshake", elapsed)
+	}
+}
+
+func TestAcceptWebSocketNonHijacker(t *testing.T) {
+	t.Parallel()
+
+	rec := httptest.NewRecorder()
+	ws, rawConn, err := acceptWebSocket(rec, newWSUpgradeRequest("/tunnel?host=10.0.1.3&port=5433"))
+	if err == nil || ws != nil || rawConn != nil {
+		t.Fatalf("expected error on non-hijacker ResponseWriter, got ws=%v rawConn=%v err=%v", ws, rawConn, err)
+	}
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected HTTP 501 Not Implemented, got %d", rec.Code)
+	}
+}
