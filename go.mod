@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	cloud.google.com/go/alloydbconn v1.21.0
-	cloud.google.com/go/auth v0.24.7
+	cloud.google.com/go/auth v0.24.8
 	cloud.google.com/go/cloudsqlconn v1.27.3
 	github.com/alecthomas/kong v1.17.0
 	github.com/coder/websocket v1.8.17
