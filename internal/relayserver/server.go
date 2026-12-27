@@ -1,6 +1,7 @@
 package relayserver
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -62,8 +63,58 @@ func replaceCloudLoggingAttr(_ []string, a slog.Attr) slog.Attr {
 
 type activeTunnel struct {
 	ws       *websocket.Conn
+	rawConn  net.Conn
 	upstream net.Conn
 	cancel   context.CancelFunc
+}
+
+type hijackCapturingWriter struct {
+	http.ResponseWriter
+	hj   http.Hijacker
+	conn net.Conn
+}
+
+func (w *hijackCapturingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *hijackCapturingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := w.hj.Hijack()
+	if err == nil {
+		w.conn = conn
+	}
+	return conn, brw, err
+}
+
+func findHijacker(w http.ResponseWriter) (http.Hijacker, bool) {
+	for w != nil {
+		if hj, ok := w.(http.Hijacker); ok {
+			return hj, true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil, false
+		}
+		w = u.Unwrap()
+	}
+	return nil, false
+}
+
+// acceptWebSocket upgrades r to a WebSocket connection using strict default
+// Origin verification (never InsecureSkipVerify) while capturing the hijacked
+// underlying net.Conn so forced shutdown can unblock stalled close handshakes.
+func acceptWebSocket(w http.ResponseWriter, r *http.Request) (*websocket.Conn, net.Conn, error) {
+	hj, ok := findHijacker(w)
+	if !ok {
+		ws, err := websocket.Accept(w, r, nil)
+		return ws, nil, err
+	}
+	capture := &hijackCapturingWriter{ResponseWriter: w, hj: hj}
+	ws, err := websocket.Accept(capture, r, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ws, capture.conn, nil
 }
 
 // Server serves /healthz and /tunnel for Cloud Run DB relaying.
@@ -213,11 +264,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// Immediately abort any in-flight upstream dials so HTTP shutdown is never starved.
 	s.dialCancel()
 
+	var closeWG sync.WaitGroup
 	for _, t := range active {
-		go func(tun *activeTunnel) {
-			_ = tun.ws.Close(websocket.StatusGoingAway, "relay shutting down")
-			_ = tun.upstream.Close()
-		}(t)
+		closeWG.Go(func() {
+			_ = t.ws.Close(websocket.StatusGoingAway, "relay shutting down")
+			_ = t.upstream.Close()
+		})
 	}
 
 	done := make(chan struct{})
@@ -227,20 +279,26 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		closeWG.Wait()
 		return nil
 	case <-ctx.Done():
 		forceCloseTunnels(active)
 		<-done
+		closeWG.Wait()
 		return ctx.Err()
 	}
 }
 
 func forceCloseTunnels(active []*activeTunnel) {
-	// Cancel tunnel contexts and close upstream DB sockets first across all tunnels
-	// so blocked wsConn.Read / io.Copy calls unblock immediately before CloseNow.
+	// Cancel tunnel contexts, close upstream DB sockets, and close hijacked
+	// client TCP sockets first across all tunnels so blocked wsConn.Read,
+	// io.Copy, and coder/websocket's 5s waitCloseHandshake() unblock immediately.
 	for _, t := range active {
 		t.cancel()
 		_ = t.upstream.Close()
+		if t.rawConn != nil {
+			_ = t.rawConn.Close()
+		}
 	}
 	var wg sync.WaitGroup
 	for _, t := range active {
@@ -317,8 +375,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Strict default Origin verification prevents CSWSH (never InsecureSkipVerify).
-	ws, err := websocket.Accept(w, r, nil)
+	ws, rawConn, err := acceptWebSocket(w, r)
 	if err != nil {
 		s.logger.Warn("websocket upgrade failed",
 			slog.String("target", target),
@@ -334,7 +391,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
 	defer cancelTunnel()
 
-	tunnel := &activeTunnel{ws: ws, upstream: upstream, cancel: cancelTunnel}
+	tunnel := &activeTunnel{ws: ws, rawConn: rawConn, upstream: upstream, cancel: cancelTunnel}
 	if !s.registerTunnel(tunnel) {
 		_ = ws.Close(websocket.StatusGoingAway, "relay shutting down")
 		_ = upstream.Close()
