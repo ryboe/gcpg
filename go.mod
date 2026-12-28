@@ -8,7 +8,7 @@ require (
 	cloud.google.com/go/cloudsqlconn v1.27.4
 	github.com/alecthomas/kong v1.17.0
 	github.com/coder/websocket v1.8.17
-	oneyaml.dev/go v1.0.0
+	oneyaml.dev/go v1.0.1
 	pgregory.net/rapid v1.3.0
 )
 
